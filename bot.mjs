@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Bot alert Telegram Solana KHUSUS DLMM: NEW POOL DLMM (umur <=30
 // menit) + PUMP 5M (volume 5 menit >= $25rb, dilonggarkan Mulyo, hanya
-// token yang punya pool DLMM). Cron tick 1 menit, state atomik,
+// token yang punya pool DLMM). Mode --loop untuk PM2 (tick live tiap
+// 60 detik) atau tick sekali jalan untuk cron, state atomik,
 // cooldown per token+jenis 15 menit, maks 3 alert/scan.
 //
 // Sumber data:
@@ -49,6 +50,7 @@ const CFG = {
   newPoolMinTx5m: Number(env.NEW_POOL_MIN_TX5M || 5),
   cooldownMs: Number(env.ALERT_COOLDOWN_MIN || 15) * 60_000,
   maxPerScan: Number(env.ALERT_MAX_PER_SCAN || 3),
+  loopIntervalMs: Math.max(10, Number(env.LOOP_INTERVAL_SEC || 60)) * 1000,
 };
 
 const num = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null);
@@ -400,9 +402,49 @@ async function runTick(dryRun) {
   } finally { releaseLock(); }
 }
 
+// -------------------------------------------------------------------- loop
+// Mode PM2: tick live tiap LOOP_INTERVAL_SEC (default 60) terus-menerus.
+// Error satu tick dicatat, loop lanjut. SIGTERM/SIGINT: tick yang sedang
+// jalan diselesaikan dulu (state/lock tetap aman), lalu keluar bersih.
+async function runLoop() {
+  let stopping = false;
+  let wake = null;
+  const onSignal = (sig) => {
+    if (stopping) return;
+    stopping = true;
+    console.log(JSON.stringify({ ts: new Date().toISOString(), loop: "berhenti", sinyal: sig }));
+    if (wake) wake();
+  };
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
+  process.on("SIGINT", () => onSignal("SIGINT"));
+  console.log(JSON.stringify({
+    ts: new Date().toISOString(), loop: "mulai",
+    intervalDetik: CFG.loopIntervalMs / 1000, pid: process.pid,
+  }));
+  while (!stopping) {
+    const started = Date.now();
+    try { await runTick(false); }
+    catch (e) {
+      console.error(JSON.stringify({
+        ts: new Date().toISOString(), loop: "tick-gagal",
+        error: String(e?.message || e).slice(0, 300),
+      }));
+    }
+    if (stopping) break;
+    const waitMs = CFG.loopIntervalMs - (Date.now() - started);
+    if (waitMs > 0)
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => { wake = null; resolve(); }, waitMs);
+        wake = () => { clearTimeout(timer); wake = null; resolve(); };
+      });
+  }
+  console.log(JSON.stringify({ ts: new Date().toISOString(), loop: "selesai" }));
+}
+
 // --------------------------------------------------------------------- CLI
 const cmd = process.argv[2] || "tick";
-if (cmd === "tick") await runTick(false);
+if (cmd === "--loop" || cmd === "loop") await runLoop();
+else if (cmd === "tick") await runTick(false);
 else if (cmd === "--dry-run" || cmd === "dry-run") await runTick(true);
 else if (cmd === "--test" || cmd === "test") {
   await sendTelegram("✅ Tes bot alert pump Solana — koneksi Telegram OK.");
@@ -441,5 +483,5 @@ else if (cmd === "--test" || cmd === "test") {
   console.log("self-test: " + pass + " lolos, " + fail + " gagal");
   if (fail) process.exit(1);
 } else {
-  console.log("Pakai: node bot.mjs tick | --dry-run | --test | --get-chat-id | self-test");
+  console.log("Pakai: node bot.mjs --loop | tick | --dry-run | --test | --get-chat-id | self-test");
 }

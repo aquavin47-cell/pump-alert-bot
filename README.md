@@ -17,8 +17,9 @@ jenis berlabel jelas:
 Ambang di atas sudah dilonggarkan atas perintah Mulyo (dari volume
 $100rb, likuiditas new pool $10rb, umur 30 menit, cooldown 30 menit).
 Filter keamanan inti tidak dilonggarkan: authority aktif dan wash
-mencolok tetap ditolak. Cron tick tiap 1 menit, state atomik,
-cooldown per token/pool+jenis 15 menit, maks 3 alert per scan.
+mencolok tetap ditolak. Jalan di PM2 mode `--loop` (tick live tiap
+60 detik), state atomik, cooldown per token/pool+jenis 15 menit,
+maks 3 alert per scan.
 
 ## Sumber data dan status probe
 
@@ -70,20 +71,35 @@ node bot.mjs --dry-run
 node bot.mjs --test
 ```
 
-`--test` mengirim satu pesan tes ke Telegram. Cron tiap 1 menit:
+`--test` mengirim satu pesan tes ke Telegram. Jalan live di PM2
+(mode `--loop`, tick tiap 60 detik, error satu tick tidak mematikan
+loop, SIGTERM/SIGINT ditangani bersih):
 
 ```
-(crontab -l 2>/dev/null; echo '* * * * * cd /home/ubuntu/pump-alert-bot && /usr/bin/node bot.mjs tick >> bot.log 2>&1') | crontab -
-crontab -l
-tail -5 bot.log
+pm2 start bot.mjs --name pump-alert -- --loop
+pm2 save
+pm2 status
+pm2 logs pump-alert --lines 20 --nostream
 ```
+
+Kalau sebelumnya sempat dipasang cron, hapus cron lamanya supaya
+tidak dobel tick:
+
+```
+crontab -l | grep -v pump-alert-bot | crontab -
+crontab -l
+```
+
+Mode tick sekali jalan tetap ada (`node bot.mjs tick`) untuk cron
+atau cek manual, dan `--dry-run` untuk tes tanpa kirim Telegram.
 
 ## Setelan (env di .env, tanpa edit kode)
 
 `PUMP_VOL5M_MIN` (25000), `PUMP_MIN_LIQ` (10000), `PUMP_MIN_TX` (15),
 `WASH_AVG_TX_MAX` (10000), `NEW_POOL_MAX_AGE_MIN` (60),
 `NEW_POOL_MIN_LIQ` (5000), `NEW_POOL_MIN_TX5M` (5),
-`ALERT_COOLDOWN_MIN` (15), `ALERT_MAX_PER_SCAN` (3).
+`ALERT_COOLDOWN_MIN` (15), `ALERT_MAX_PER_SCAN` (3),
+`LOOP_INTERVAL_SEC` (60, interval tick mode `--loop`).
 
 Token Telegram dan key GMGN hanya di `.env` VPS — jangan commit,
 jangan kirim lewat chat. Bot ini alert saja, tidak trading.
