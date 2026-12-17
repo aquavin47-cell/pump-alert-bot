@@ -1,41 +1,47 @@
-# Bot alert pump Solana → Telegram
+# Bot alert DLMM Solana → Telegram
 
-Alert ke bot Telegram @cekmarket001_bot, dua jenis berlabel jelas:
+Khusus Meteora DLMM, alert ke bot Telegram @cekmarket001_bot, dua
+jenis berlabel jelas:
 
-- **🆕 NEW POOL** — pool Solana baru umur ≤30 menit, likuiditas ≥$10rb,
-  tx 5m ≥10. Sumber GeckoTerminal `new_pools` (PumpSwap, Raydium,
-  Meteora, dll) + Meteora Pool Discovery (DLMM/DAMM).
-- **🚀 PUMP 5M** — token volume 5 menit **≥$100rb** (ambang Mulyo),
-  likuiditas ≥$20rb, tx 5m ≥30, rata-rata volume/tx ≤$10rb (di atas
-  itu ditolak sebagai wash), mint/freeze authority aktif ditolak.
-  Pesan berisi volume 5m, perubahan harga 5m, tx buy/sell + buy ratio,
-  market cap, likuiditas, holders bila ada, umur pool, link
-  DexScreener + GMGN.
+- **🆕 NEW POOL DLMM** — pool DLMM baru umur ≤60 menit, likuiditas
+  ≥$5rb, tx 5m ≥5. Bukan DAMM/PumpSwap/Raydium.
+- **🚀 PUMP 5M DLMM** — token volume 5 menit **≥$25rb** yang punya
+  pool DLMM, likuiditas ≥$10rb, tx 5m ≥15, rata-rata volume/tx
+  ≤$10rb (di atas itu ditolak wash), mint/freeze authority aktif
+  ditolak. Token pump tanpa pool DLMM ditolak dengan alasan tercatat
+  di log scan. Pesan berisi volume 5m, perubahan harga 5m, tx
+  buy/sell + buy ratio bila ada, market cap, likuiditas, holders,
+  umur pool, **fee/activeTVL pool DLMM terbaik (%/5m) + bin_step**,
+  alamat pool, link DexScreener + GMGN.
 
-Cron tick tiap 1 menit, state atomik, cooldown per token+jenis
-30 menit, maks 3 alert per scan (volume terbesar dulu).
+Ambang di atas sudah dilonggarkan atas perintah Mulyo (dari volume
+$100rb, likuiditas new pool $10rb, umur 30 menit, cooldown 30 menit).
+Filter keamanan inti tidak dilonggarkan: authority aktif dan wash
+mencolok tetap ditolak. Cron tick tiap 1 menit, state atomik,
+cooldown per token/pool+jenis 15 menit, maks 3 alert per scan.
 
 ## Sumber data dan status probe
 
-Terprobe live 18 Des 2026 dari sisi Ember (tanpa key):
+Utama: Meteora Pool Discovery `timeframe=5m` filter
+`pool_type=dlmm` — `category=new` rentang `pool_created_at` 60 menit
+terakhir untuk new pool, `category=trending volume>=100` untuk peta
+pool DLMM per token (pool terbaik = fee/activeTVL 5m tertinggi).
+Terprobe live 18 Des 2026: `fee_active_tvl_ratio` persen per 5m,
+`bin_step` di `dlmm_params.bin_step`.
 
-- GeckoTerminal Solana `new_pools` + `trending_pools` — 200, field
-  volume m5, tx buy/sell m5, price change m5, reserve, pool_created_at.
-- Meteora Pool Discovery `timeframe=5m` — 200, field volume, swap_count,
-  tvl, pool_created_at, holders, authority token_x.
+Pelengkap data token saja (bukan sumber pool non-DLMM):
+GeckoTerminal `trending_pools` dan GMGN OpenAPI
+`GET /v1/market/rank?chain=sol&interval=5m` bila `GMGN_API_KEY` ada
+(parser rank defensif, cooldown 429 dihormati). Tanpa key bot tetap
+jalan dari Meteora + GeckoTerminal, status scan `gmgn:tanpa-key`.
 
-Menunggu key Mulyo di VPS:
-
-- GMGN OpenAPI `GET /v1/market/rank?chain=sol&interval=5m` — endpoint
-  dan auth `X-APIKEY` + `timestamp` + `client_id` mengikuti pola bot
-  uyar yang sudah terbukti menerima key; parser rank defensif
-  (`data.rank`/`data.data.rank`/`rank`/`data` array), cooldown 429
-  dihormati (request berulang memperpanjang ban GMGN). Tanpa key bot
-  tetap jalan dari GeckoTerminal + Meteora, status scan `gmgn:tanpa-key`.
-
-Catatan jujur: volume 5m ≥$100rb itu langka — dry-run pertama
-54 kandidat unik, 0 lolos pump, 3 lolos new pool. Alert pump akan
-sering kosong; itu ambangnya, bukan bug.
+Catatan jujur dry-run 18 Des 2026: sebelum longgar 0 pump / 0 new
+pool dari 62 kandidat unik; sesudah longgar tetap 0/0 saat itu juga —
+kandidat pump DLMM terbesar (MU-USDC volume 5m ±$187rb, SKHY-USDC
+±$137rb) tertolak mint/freeze authority aktif (token saham/RWA
+issuer-nya memang memegang authority), dan 4 pool DLMM baru semuanya
+likuiditas di bawah $5rb. Alert akan muncul saat pasar memberi
+kandidat yang lolos filter inti.
 
 ## Pasang di VPS
 
@@ -72,12 +78,12 @@ crontab -l
 tail -5 bot.log
 ```
 
-## Setelan (env, opsional)
+## Setelan (env di .env, tanpa edit kode)
 
-`PUMP_VOL5M_MIN` (100000), `PUMP_MIN_LIQ` (20000), `PUMP_MIN_TX` (30),
-`WASH_AVG_TX_MAX` (10000), `NEW_POOL_MAX_AGE_MIN` (30),
-`NEW_POOL_MIN_LIQ` (10000), `NEW_POOL_MIN_TX5M` (10),
-`ALERT_COOLDOWN_MIN` (30), `ALERT_MAX_PER_SCAN` (3).
+`PUMP_VOL5M_MIN` (25000), `PUMP_MIN_LIQ` (10000), `PUMP_MIN_TX` (15),
+`WASH_AVG_TX_MAX` (10000), `NEW_POOL_MAX_AGE_MIN` (60),
+`NEW_POOL_MIN_LIQ` (5000), `NEW_POOL_MIN_TX5M` (5),
+`ALERT_COOLDOWN_MIN` (15), `ALERT_MAX_PER_SCAN` (3).
 
 Token Telegram dan key GMGN hanya di `.env` VPS — jangan commit,
 jangan kirim lewat chat. Bot ini alert saja, tidak trading.

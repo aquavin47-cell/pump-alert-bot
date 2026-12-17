@@ -1,14 +1,17 @@
 #!/usr/bin/env node
-// Bot alert Telegram Solana: NEW POOL (umur <=30 menit) + PUMP 5M
-// (volume 5 menit >= $100rb, ambang Mulyo). Cron tick 1 menit,
-// state atomik, cooldown per token+jenis 30 menit, maks 3 alert/scan.
+// Bot alert Telegram Solana KHUSUS DLMM: NEW POOL DLMM (umur <=30
+// menit) + PUMP 5M (volume 5 menit >= $25rb, dilonggarkan Mulyo, hanya
+// token yang punya pool DLMM). Cron tick 1 menit, state atomik,
+// cooldown per token+jenis 15 menit, maks 3 alert/scan.
 //
 // Sumber data:
-// - GMGN OpenAPI rank interval 5m chain=sol bila GMGN_API_KEY ada
-//   (cooldown 429 dihormati, parser rank defensif).
-// - GeckoTerminal Solana new_pools + trending_pools (fallback/utama
-//   new pool, mencakup PumpSwap/Raydium/Meteora/dll).
-// - Meteora Pool Discovery timeframe=5m (DLMM/DAMM).
+// - Utama: Meteora Pool Discovery timeframe=5m filter pool_type=dlmm
+//   (category=new rentang pool_created_at 30 menit terakhir +
+//   category=trending volume>=100 untuk peta pool DLMM per token).
+// - Pelengkap data token saja: GMGN OpenAPI rank 5m chain=sol bila
+//   GMGN_API_KEY ada (cooldown 429 dihormati) + GeckoTerminal
+//   trending_pools. Pool non-DLMM (DAMM/PumpSwap/Raydium) tidak
+//   pernah jadi alert; token pump tanpa pool DLMM ditolak tercatat.
 // Telegram: token dari env TELEGRAM_BOT_TOKEN, chat dari
 // TELEGRAM_CHAT_ID. Token tidak pernah dicetak/ditulis di kode.
 
@@ -37,14 +40,14 @@ const TG_TOKEN = env.TELEGRAM_BOT_TOKEN || "";
 const TG_CHAT = env.TELEGRAM_CHAT_ID || "";
 
 const CFG = {
-  pumpVol5mMin: Number(env.PUMP_VOL5M_MIN || 100_000), // ambang Mulyo
-  pumpMinLiq: Number(env.PUMP_MIN_LIQ || 20_000),
-  pumpMinTx: Number(env.PUMP_MIN_TX || 30),
+  pumpVol5mMin: Number(env.PUMP_VOL5M_MIN || 25_000), // dilonggarkan Mulyo dari $100rb
+  pumpMinLiq: Number(env.PUMP_MIN_LIQ || 10_000),
+  pumpMinTx: Number(env.PUMP_MIN_TX || 15),
   washAvgTxMax: Number(env.WASH_AVG_TX_MAX || 10_000), // vol/tx di atas ini = wash
-  newPoolMaxAgeMin: Number(env.NEW_POOL_MAX_AGE_MIN || 30),
-  newPoolMinLiq: Number(env.NEW_POOL_MIN_LIQ || 10_000),
-  newPoolMinTx5m: Number(env.NEW_POOL_MIN_TX5M || 10),
-  cooldownMs: Number(env.ALERT_COOLDOWN_MIN || 30) * 60_000,
+  newPoolMaxAgeMin: Number(env.NEW_POOL_MAX_AGE_MIN || 60),
+  newPoolMinLiq: Number(env.NEW_POOL_MIN_LIQ || 5_000),
+  newPoolMinTx5m: Number(env.NEW_POOL_MIN_TX5M || 5),
+  cooldownMs: Number(env.ALERT_COOLDOWN_MIN || 15) * 60_000,
   maxPerScan: Number(env.ALERT_MAX_PER_SCAN || 3),
 };
 
@@ -181,27 +184,42 @@ async function fetchGecko(kind) {
 }
 
 // ---------------------------------------------------------------- Meteora
-async function fetchMeteora() {
-  const filters = ["tvl>=" + CFG.newPoolMinLiq, "volume>=1000"].join("&&");
-  const url = "https://pool-discovery-api.datapi.meteora.ag/pools?page_size=50" +
-    "&timeframe=5m&category=trending&filter_by=" + encodeURIComponent(filters);
-  const data = await fetchJson(url);
-  return (Array.isArray(data?.data) ? data.data : []).map((p) => ({
+// Khusus DLMM: pool_type=dlmm selalu di filter server, dan pool_type
+// dicek lagi di klien. fee_active_tvl_ratio dalam persen per 5m,
+// bin_step di dlmm_params.bin_step (terprobe live 18 Des 2026).
+function meteoraPool(p) {
+  return {
     source: "Meteora", token: p.token_x?.address || null,
     symbol: p.token_x?.symbol || (p.name || "?").split("-")[0],
-    pool: p.pool_address || null, dex: "meteora-" + (p.pool_type || "?"),
-    vol5m: num(p.volume), priceChg5m: num(p.price_change_pct ?? p.base_token_price_change_pct),
+    pool: p.pool_address || null, dex: "meteora-dlmm", poolType: p.pool_type || null,
+    vol5m: num(p.volume), priceChg5m: num(p.pool_price_change_pct),
     buys: null, sells: null, tx: num(p.swap_count),
-    mcap: num(p.token_x?.market_cap ?? p.base_token_market_cap), liq: num(p.tvl),
+    uniqueTraders: num(p.unique_traders),
+    mcap: num(p.token_x?.market_cap), liq: num(p.tvl), activeTvl: num(p.active_tvl),
+    feeActiveTvlPct: num(p.fee_active_tvl_ratio),
+    binStep: num(p.dlmm_params?.bin_step),
     holders: num(p.base_token_holders),
     createdAtMs: num(p.pool_created_at),
     mintAuthority: p.token_x?.has_mint_authority === true,
     freezeAuthority: p.token_x?.has_freeze_authority === true,
-  })).filter((c) => c.token);
+  };
+}
+async function fetchMeteoraDlmm(kind, nowMs) {
+  const filters = kind === "new"
+    ? "pool_type=dlmm&&pool_created_at>=" + (nowMs - CFG.newPoolMaxAgeMin * 60000) +
+      "&&pool_created_at<=" + nowMs
+    : "pool_type=dlmm&&volume>=100";
+  const url = "https://pool-discovery-api.datapi.meteora.ag/pools?page_size=100" +
+    "&timeframe=5m&category=" + kind + "&filter_by=" + encodeURIComponent(filters);
+  const data = await fetchJson(url);
+  return (Array.isArray(data?.data) ? data.data : [])
+    .map(meteoraPool)
+    .filter((c) => c.token && c.poolType === "dlmm");
 }
 
 // ------------------------------------------------------------------ filter
 export function pumpReject(c) {
+  if (!c.dlmm) return "tidak punya pool DLMM";
   if (c.vol5m === null || c.vol5m < CFG.pumpVol5mMin)
     return "volume 5m " + fmtUsd(c.vol5m) + " < " + fmtUsd(CFG.pumpVol5mMin);
   if (c.liq !== null && c.liq < CFG.pumpMinLiq)
@@ -214,6 +232,7 @@ export function pumpReject(c) {
   return null;
 }
 export function newPoolReject(c, nowMs) {
+  if (c.poolType !== "dlmm") return "bukan pool DLMM";
   if (c.createdAtMs === null) return "umur pool tidak diketahui";
   const ageMin = (nowMs - c.createdAtMs) / 60000;
   if (ageMin < 0 || ageMin > CFG.newPoolMaxAgeMin)
@@ -244,14 +263,19 @@ function commonLines(c, nowMs) {
       (c.holders !== null ? " · Holders " + c.holders : ""),
     "Umur pool " + fmtAge(c.createdAtMs ? nowMs - c.createdAtMs : null) +
       " · " + c.dex + " · sumber " + c.source,
+    ...(c.dlmm ? ["Pool DLMM terbaik fee/activeTVL " +
+      (c.dlmm.feeActiveTvlPct !== null ? c.dlmm.feeActiveTvlPct.toFixed(4) + "%/5m" : "?") +
+      " · bin_step " + (c.dlmm.binStep ?? "?") +
+      " · TVL " + fmtUsd(c.dlmm.liq) + " (aktif " + fmtUsd(c.dlmm.activeTvl) + ")",
+      "Pool: " + c.dlmm.pool] : []),
     "Token: " + c.token,
     links(c),
   ].join("\n");
 }
 const pumpMessage = (c, nowMs) =>
-  "🚀 PUMP 5M — " + c.symbol + "\n" + commonLines(c, nowMs);
+  "🚀 PUMP 5M DLMM — " + c.symbol + "\n" + commonLines(c, nowMs);
 const newPoolMessage = (c, nowMs) =>
-  "🆕 NEW POOL — " + c.symbol + "\n" + commonLines(c, nowMs);
+  "🆕 NEW POOL DLMM — " + c.symbol + "\n" + commonLines(c, nowMs);
 
 // ---------------------------------------------------------------- telegram
 async function sendTelegram(text) {
@@ -292,12 +316,12 @@ async function runTick(dryRun) {
           state.gmgnCooldownUntil = e.resetAtMs && e.resetAtMs > nowMs ? e.resetAtMs : nowMs + 600_000;
       }
     }
-    // GeckoTerminal new + trending, Meteora 5m — kegagalan satu sumber
-    // tidak mematikan tick.
+    // Meteora DLMM (utama) + GeckoTerminal trending (pelengkap token).
+    // Kegagalan satu sumber tidak mematikan tick.
     for (const [name, fn] of [
-      ["geckoNew", () => fetchGecko("new_pools")],
+      ["meteoraNewDlmm", () => fetchMeteoraDlmm("new", nowMs)],
+      ["meteoraTrendingDlmm", () => fetchMeteoraDlmm("trending", nowMs)],
       ["geckoTrending", () => fetchGecko("trending_pools")],
-      ["meteora", fetchMeteora],
     ]) {
       try {
         const list = await fn();
@@ -316,6 +340,18 @@ async function runTick(dryRun) {
       for (const k of Object.keys(small)) if (big[k] === null || big[k] === undefined) big[k] = small[k];
       byToken.set(c.token, big);
     }
+    // Pool DLMM terbaik per token = fee/activeTVL 5m tertinggi.
+    const dlmmByToken = new Map();
+    for (const c of all) {
+      if (c.poolType !== "dlmm") continue;
+      const prev = dlmmByToken.get(c.token);
+      if (!prev || (c.feeActiveTvlPct ?? -1) > (prev.feeActiveTvlPct ?? -1))
+        dlmmByToken.set(c.token, c);
+    }
+    for (const c of byToken.values()) c.dlmm = dlmmByToken.get(c.token) || null;
+    // Kandidat new-pool dinilai per pool DLMM, bukan per token gabungan.
+    const newPoolCandidates = all.filter((c) => c.poolType === "dlmm");
+    for (const c of newPoolCandidates) c.dlmm = dlmmByToken.get(c.token) || c;
     const uniq = [...byToken.values()];
 
     const alerts = [], rejected = { pump: {}, newPool: {} };
@@ -324,16 +360,25 @@ async function runTick(dryRun) {
       const pr = pumpReject(c);
       if (!pr) alerts.push({ type: "pump", c, text: pumpMessage(c, nowMs) });
       else bump(rejected.pump, pr);
+    }
+    const seenNewPool = new Set();
+    for (const c of newPoolCandidates) {
+      if (seenNewPool.has(c.pool)) continue;
+      seenNewPool.add(c.pool);
       const nr = newPoolReject(c, nowMs);
       if (!nr) alerts.push({ type: "new", c, text: newPoolMessage(c, nowMs) });
       else bump(rejected.newPool, nr);
     }
+    // Token pump tanpa pool DLMM tercatat sebagai reject, bukan diam.
+    for (const c of uniq)
+      if (!c.dlmm && c.vol5m !== null && c.vol5m >= CFG.pumpVol5mMin)
+        bump(rejected.pump, "tidak punya pool DLMM");
     alerts.sort((a, b) => (b.c.vol5m ?? 0) - (a.c.vol5m ?? 0));
 
     let sent = 0, skippedCooldown = 0;
     for (const a of alerts) {
       if (sent >= CFG.maxPerScan) break;
-      const key = a.type + ":" + a.c.token;
+      const key = a.type + ":" + (a.type === "new" ? a.c.pool : a.c.token);
       if (state.alerted[key] && nowMs - state.alerted[key] < CFG.cooldownMs) { skippedCooldown++; continue; }
       if (dryRun) console.log("--- DRY-RUN ALERT ---\n" + a.text);
       else await sendTelegram(a.text);
@@ -383,13 +428,16 @@ else if (cmd === "--test" || cmd === "test") {
   eq("rank top", extractGmgnRank({ rank: [3] }), [3]);
   eq("data array", extractGmgnRank({ data: [4] }), [4]);
   eq("rank rusak", extractGmgnRank({ data: {} }), null);
-  const base = { vol5m: 150_000, liq: 50_000, tx: 100, createdAtMs: Date.now() - 600_000 };
+  const base = { vol5m: 150_000, liq: 50_000, tx: 100, poolType: "dlmm",
+    dlmm: { feeActiveTvlPct: 0.01, binStep: 20 }, createdAtMs: Date.now() - 600_000 };
+  eq("pump tanpa DLMM", pumpReject({ ...base, dlmm: null }), "tidak punya pool DLMM");
+  eq("new bukan DLMM", newPoolReject({ ...base, poolType: "damm_v2" }, Date.now()), "bukan pool DLMM");
   eq("pump lolos", pumpReject(base), null);
-  eq("pump vol kurang", pumpReject({ ...base, vol5m: 99_999 }) !== null, true);
+  eq("pump vol kurang", pumpReject({ ...base, vol5m: 24_999 }) !== null, true);
   eq("pump wash", pumpReject({ ...base, tx: 10 }) !== null, true);
   eq("new lolos", newPoolReject(base, Date.now()), null);
-  eq("new tua", newPoolReject({ ...base, createdAtMs: Date.now() - 31 * 60000 }, Date.now()) !== null, true);
-  eq("new liq kurang", newPoolReject({ ...base, liq: 5_000 }, Date.now()) !== null, true);
+  eq("new tua", newPoolReject({ ...base, createdAtMs: Date.now() - 61 * 60000 }, Date.now()) !== null, true);
+  eq("new liq kurang", newPoolReject({ ...base, liq: 4_999 }, Date.now()) !== null, true);
   console.log("self-test: " + pass + " lolos, " + fail + " gagal");
   if (fail) process.exit(1);
 } else {
