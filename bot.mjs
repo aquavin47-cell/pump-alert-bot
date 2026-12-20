@@ -28,6 +28,11 @@
 //   pernah jadi alert; token pump tanpa pool DLMM ditolak tercatat.
 // Telegram: token dari env TELEGRAM_BOT_TOKEN, chat dari
 // TELEGRAM_CHAT_ID. Token tidak pernah dicetak/ditulis di kode.
+// 🔎 Tempel CA di chat Telegram yang sama (mode --loop): bot membalas
+// analisis narasi (kata kunci meta + bukti angka, BUKAN sentimen X
+// sungguhan), status migrasi pump.fun, dan filter kita (gate fees
+// A/TVL B, slowrug, pair SOL/DLMM, printing). Hanya chat yang
+// dikonfigurasi yang dilayani; chat lain diabaikan.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -223,6 +228,10 @@ const CFG = {
   meteoraTvlMaxPctMcap: numEnv("METEORA_TVL_MAX_PCT_MCAP", 10),
   feesGateCacheMin: numEnv("FEES_GATE_CACHE_MIN", 10),
   feesGateMaxPages: Math.floor(numEnv("FEES_GATE_MAX_PAGES", 4, 1)),
+  // 🔎 analisis tempel CA di Telegram (mode --loop)
+  caEnabled: boolEnv("CA_ANALYSIS_ENABLED", true),
+  caPollSec: numEnv("CA_POLL_SEC", 5, 2),
+  caMaxPerPoll: Math.floor(numEnv("CA_MAX_PER_POLL", 3, 1)),
 };
 
 // Pair SOL saja (perintah Mulyo): satu sisi wrapped SOL, sisi lain
@@ -414,7 +423,7 @@ async function fetchJson(url, opts = {}, timeoutMs = 20000) {
 
 // ------------------------------------------------------------------ state
 function loadState() {
-  const fresh = { version: 2, alerted: {}, gmgnCooldownUntil: null, ticks: 0, history: {} };
+  const fresh = { version: 2, alerted: {}, gmgnCooldownUntil: null, ticks: 0, history: {}, tgUpdateOffset: null };
   try {
     const s = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
     if (!s || typeof s !== "object" || Array.isArray(s)) return fresh;
@@ -439,6 +448,7 @@ function loadState() {
       version: 2, alerted, history,
       gmgnCooldownUntil: Number.isFinite(s.gmgnCooldownUntil) ? s.gmgnCooldownUntil : null,
       ticks: Number.isFinite(s.ticks) ? s.ticks : 0,
+      tgUpdateOffset: Number.isFinite(s.tgUpdateOffset) ? s.tgUpdateOffset : null,
     };
   } catch { /* state baru */ }
   return fresh;
@@ -822,12 +832,14 @@ export function newPoolReject(c, nowMs, skipWet = false) {
 // organic score, dan bleed likuiditas/harga/holder 1j/6j/24j untuk
 // deteksi slow rug. Best-effort: gagal = null, filter memakai data
 // Meteora/GMGN/Gecko yang ada.
-async function fetchJupiter(mint) {
-  const data = await fetchJson(
+async function fetchJupiterAsset(mint, fetcher = fetchJson) {
+  const data = await fetcher(
     "https://datapi.jup.ag/v1/assets/search?query=" + encodeURIComponent(mint), {}, 12000);
   // Hanya hasil yang id-nya persis mint ini. Fallback data[0] bisa
   // menempelkan buy ratio/bots/authority token LAIN ke kandidat.
-  const t = (Array.isArray(data) ? data : [data]).find((x) => x?.id === mint);
+  return (Array.isArray(data) ? data : [data]).find((x) => x?.id === mint) || null;
+}
+export function parseJupiter(t) {
   if (!t) return null;
   const bv = num(t.stats5m?.buyVolume), sv = num(t.stats5m?.sellVolume);
   const st = (s) => s ? {
@@ -843,6 +855,9 @@ async function fetchJupiter(mint) {
       t.audit?.freezeAuthorityDisabled === false,
     stats5m: st(t.stats5m), stats1h: st(t.stats1h), stats6h: st(t.stats6h), stats24h: st(t.stats24h),
   };
+}
+async function fetchJupiter(mint) {
+  return parseJupiter(await fetchJupiterAsset(mint));
 }
 
 // ------------------------------------------------------- ♻️ reversal
@@ -1465,11 +1480,381 @@ const flipMessage = (c, nowMs) => {
     "\nTiap flip bayar biaya transaksi; tren satu arah atau lantai range jebol = nyangkut token. Bukan jaminan fee > biaya flip + IL.";
 };
 
+// ------------------------------------------------------ 🔎 tempel CA
+// Mulyo menempel contract address token Solana di chat Telegram bot
+// ini; bot membalas narasi + kuat/tidak, status migrasi, dan hasil
+// filter kita. JUJUR soal narasi: penilaian dari kata kunci meta di
+// nama/simbol/deskripsi/socials (Jupiter + DexScreener) ditambah
+// bukti angka (volume, holder, organic). Ini BUKAN membaca sentimen
+// X sungguhan dan bukan jaminan narasi akan jalan.
+export const CA_RE = /\b[1-9A-HJ-NP-Za-km-z]{32,44}\b/;
+export function extractCa(text) {
+  const m = String(text || "").match(CA_RE);
+  return m ? m[0] : null;
+}
+// Daftar kata kunci meta. Urutan = prioritas bila seri. Kata pendek
+// (ai, cat, dog, usa) dicocokkan sebagai kata utuh / token simbol
+// supaya tidak nyangkut di tengah kata lain.
+export const NARRATIVE_KEYWORDS = [
+  ["AI/agent", ["ai", "agent", "agentic", "gpt", "llm", "neural", "robot",
+    "intelligence", "swarm", "virtuals", "sentient", "autonomous"]],
+  ["anjing", ["dog", "doge", "shiba", "inu", "puppy", "wif", "bonk",
+    "floki", "corgi", "husky", "pepe dog"]],
+  ["kucing", ["cat", "kitty", "meow", "popcat", "michi", "neko", "kitten"]],
+  ["politik", ["trump", "biden", "maga", "election", "president", "america",
+    "usa", "elon", "musk", "kamala", "vance", "liberty"]],
+  ["RWA/saham", ["rwa", "stock", "stocks", "equity", "treasury", "gold",
+    "silver", "oil", "spacex", "tesla", "nvidia", "nasdaq", "securities",
+    "tokenized", "xstock", "backed"]],
+  ["DeFi/infra", ["swap", "dex", "yield", "lending", "vault", "liquidity",
+    "perp", "perps", "bridge", "staking", "oracle", "rollup", "zk"]],
+  ["gaming", ["game", "gaming", "play", "quest", "rpg", "metaverse",
+    "nft", "arena", "racing"]],
+  ["web/3D/tech", ["three", "3d", "web", "internet", "browser", "render",
+    "graphics", "engine", "cloud", "data", "network", "protocol"]],
+  ["meme hewan/umum", ["pepe", "frog", "monkey", "ape", "bear", "bull",
+    "penguin", "duck", "chill", "moon", "rocket", "diamond"]],
+];
+const wordTokens = (text) =>
+  String(text || "").toLowerCase().split(/[^a-z0-9.]+/).filter(Boolean);
+export function narrativeScore(input) {
+  const name = input?.name || "", symbol = input?.symbol || "";
+  const desc = input?.description || "";
+  const socialText = [input?.website || "", input?.twitter || "",
+    ...(input?.socials || [])].join(" ");
+  const hay = (name + " " + symbol + " " + desc).toLowerCase();
+  const tokens = new Set([...wordTokens(name), ...wordTokens(symbol),
+    ...wordTokens(desc)]);
+  let best = null;
+  for (const [cat, kws] of NARRATIVE_KEYWORDS) {
+    const hits = kws.filter((kw) => kw.length <= 3
+      ? tokens.has(kw) : hay.includes(kw));
+    if (!hits.length) continue;
+    // Kena di nama/simbol lebih kuat daripada hanya di deskripsi.
+    const inName = hits.some((kw) =>
+      (name + " " + symbol).toLowerCase().includes(kw));
+    const score = hits.length * 2 + (inName ? 2 : 0);
+    if (!best || score > best.score) best = { cat, hits, inName, score };
+  }
+  const reasons = [];
+  let pts = 0;
+  if (best) {
+    pts += best.hits.length >= 2 || best.inName ? 25 : 15;
+    reasons.push("kata kunci " + best.cat + ": " + best.hits.join(", "));
+  } else reasons.push("tidak ada kata kunci meta yang terbaca di nama/simbol/deskripsi");
+  const hasWeb = Boolean(input?.website), hasSocial = Boolean(input?.twitter) ||
+    (input?.socials || []).length > 0;
+  if (hasWeb) { pts += 5; reasons.push("website ada"); }
+  if (hasSocial) { pts += 5; reasons.push("socials ada"); }
+  if (input?.verified) { pts += 5; reasons.push("token terverifikasi Jupiter"); }
+  const holders = input?.holders;
+  if (holders >= 10_000) { pts += 15; reasons.push("holders " + holders); }
+  else if (holders >= 3_000) { pts += 12; reasons.push("holders " + holders); }
+  else if (holders >= 1_000) { pts += 9; reasons.push("holders " + holders); }
+  else if (holders >= 300) { pts += 5; reasons.push("holders " + holders); }
+  else if (holders > 0) pts += 2;
+  const volRatio = input?.mcap > 0 && input?.vol24h !== null &&
+    input?.vol24h !== undefined ? input.vol24h / input.mcap : null;
+  if (volRatio !== null) {
+    if (volRatio >= 0.5) { pts += 20; reasons.push("volume 24j " + volRatio.toFixed(2) + "x mcap"); }
+    else if (volRatio >= 0.2) { pts += 16; reasons.push("volume 24j " + volRatio.toFixed(2) + "x mcap"); }
+    else if (volRatio >= 0.05) { pts += 11; reasons.push("volume 24j " + volRatio.toFixed(2) + "x mcap"); }
+    else if (volRatio >= 0.01) { pts += 6; reasons.push("volume 24j tipis " + volRatio.toFixed(2) + "x mcap"); }
+    else { pts += 3; reasons.push("volume 24j sangat tipis"); }
+  }
+  const organic = input?.organicScore;
+  if (organic >= 70) { pts += 15; reasons.push("organic score " + organic.toFixed(0)); }
+  else if (organic >= 50) { pts += 11; reasons.push("organic score " + organic.toFixed(0)); }
+  else if (organic >= 40) { pts += 7; reasons.push("organic score " + organic.toFixed(0)); }
+  else if (organic >= 25) pts += 3;
+  else if (organic !== null && organic !== undefined)
+    reasons.push("organic score rendah " + organic.toFixed(0));
+  const hc = input?.holderChange24h;
+  if (hc > 0) { pts += 5; reasons.push("holder 24j " + fmtPct(hc)); }
+  else if (hc !== null && hc !== undefined && hc >= -2) pts += 2;
+  else if (hc !== null && hc !== undefined)
+    reasons.push("holder 24j menyusut " + fmtPct(hc));
+  // Volume organik kecil dibanding total = sebagian besar volume bot/
+  // wash; narasi terlihat ramai tapi bukan pembeli asli.
+  const orgShare = input?.organicVolShare24h;
+  if (orgShare !== null && orgShare !== undefined) {
+    if (orgShare < 10) { pts -= 15; reasons.push("volume organik hanya " + orgShare.toFixed(1) + "% dari total (banyak bot/wash)"); }
+    else if (orgShare < 20) { pts -= 8; reasons.push("volume organik " + orgShare.toFixed(1) + "% dari total"); }
+    else reasons.push("volume organik " + orgShare.toFixed(1) + "% dari total");
+  }
+  // Narasi yang sedang didistribusikan bukan narasi kuat saat ini,
+  // walau kata kunci dan holder-nya besar.
+  if (input?.priceChange24h <= -30) {
+    pts -= 10; reasons.push("harga 24j " + fmtPct(input.priceChange24h) + " (distribusi)");
+  }
+  if (input?.buyRatio5m !== null && input?.buyRatio5m !== undefined &&
+      input.buyRatio5m < 40) {
+    pts -= 5; reasons.push("buy ratio 5m " + input.buyRatio5m.toFixed(1) + "% (sell dominan)");
+  }
+  // Tanpa kategori terbaca, angka kuat saja tidak membuat narasi kuat.
+  if (!best) pts = Math.min(pts, 59);
+  pts = Math.max(0, Math.min(100, Math.round(pts)));
+  const label = pts >= 70 ? "KUAT" : pts >= 40 ? "SEDANG" : "LEMAH";
+  return { category: best?.cat || "tidak terbaca", keywords: best?.hits || [],
+    score: pts, label, reasons };
+}
+// Status migrasi dari pool yang benar-benar ada + field Jupiter
+// (launchpad, graduatedPool, bondingCurve). Sumber dinyatakan.
+export function migrationStatus(jupAsset, pairs) {
+  const dexes = [...new Set((pairs || []).map((p) => p.dexId).filter(Boolean))];
+  const gradPool = jupAsset?.graduatedPool || null;
+  const gradPair = gradPool
+    ? (pairs || []).find((p) => p.pairAddress === gradPool) : null;
+  const bonding = num(jupAsset?.bondingCurve);
+  if (gradPool || bonding >= 100) {
+    const dest = gradPair?.dexId ||
+      (dexes.includes("pumpswap") ? "pumpswap" : null);
+    return { migrated: true,
+      label: "✅ sudah migrasi/graduated" +
+        (jupAsset?.launchpad ? " dari " + jupAsset.launchpad : "") +
+        (dest ? " ke " + dest : ""),
+      detail: "sumber Jupiter graduatedPool/bondingCurve" +
+        (gradPair ? " + pool DexScreener cocok" : "") +
+        "; dex terdeteksi: " + (dexes.join(", ") || "?") };
+  }
+  if (dexes.includes("pumpswap"))
+    return { migrated: true, label: "✅ sudah migrasi ke PumpSwap",
+      detail: "sumber pool PumpSwap di DexScreener; dex: " + dexes.join(", ") };
+  if (jupAsset?.launchpad === "pump.fun" || dexes.includes("pumpfun"))
+    return { migrated: false,
+      label: "⏳ masih bonding curve pump.fun" +
+        (bonding !== null ? " (" + bonding.toFixed(1) + "%)" : "") +
+        ", belum migrasi",
+      detail: "sumber Jupiter launchpad/bondingCurve + DexScreener" };
+  if ((pairs || []).length)
+    return { migrated: null,
+      label: "sudah punya pool DEX (" + dexes.join(", ") +
+        "), bukan/belum terkonfirmasi migrasi pump.fun",
+      detail: "sumber DexScreener; Jupiter tidak menyatakan graduated" };
+  return { migrated: false, label: "tidak ditemukan pool DEX (belum migrasi / token tidak terdaftar)",
+    detail: "DexScreener kosong untuk CA ini" };
+}
+export function parseDexPairs(data, mint) {
+  const rows = Array.isArray(data) ? data : (data?.pairs || []);
+  return rows.filter((p) => p && p.chainId === "solana" &&
+    (p.baseToken?.address === mint || p.quoteToken?.address === mint))
+    .map((p) => ({
+      dexId: p.dexId || null,
+      labels: Array.isArray(p.labels) ? p.labels : [],
+      pairAddress: p.pairAddress || null,
+      baseMint: p.baseToken?.address || null,
+      baseSymbol: p.baseToken?.symbol || null,
+      baseName: p.baseToken?.name || null,
+      quoteMint: p.quoteToken?.address || null,
+      quoteSymbol: p.quoteToken?.symbol || null,
+      liqUsd: num(p.liquidity?.usd),
+      vol24h: num(p.volume?.h24),
+      mcap: num(p.marketCap ?? p.fdv),
+      priceUsd: num(p.priceUsd),
+      websites: (p.info?.websites || []).map((w) => w?.url).filter(Boolean),
+      socials: (p.info?.socials || []).map((s2) => s2?.url).filter(Boolean),
+    }))
+    .sort((a, b) => (b.liqUsd || 0) - (a.liqUsd || 0));
+}
+const safeText = (v, max = 80) =>
+  String(v || "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
+// Analisis satu CA. fetcher bisa diganti di self-test. Semua sumber
+// best-effort: satu API gagal tidak menggagalkan analisis, bagian
+// yang hilang dinyatakan tidak tersedia.
+export async function analyzeCa(mint, nowMs = Date.now(), fetcher = fetchJson) {
+  const errors = [];
+  const grab = async (label, fn) => {
+    try { return await fn(); }
+    catch (e) { errors.push(label + ": " + String(e?.message || e).slice(0, 100)); return null; }
+  };
+  const jupAsset = await grab("Jupiter", () => fetchJupiterAsset(mint, fetcher));
+  const jup = parseJupiter(jupAsset);
+  const dexData = await grab("DexScreener", () => fetcher(
+    "https://api.dexscreener.com/token-pairs/v1/solana/" + encodeURIComponent(mint), {}, 15000));
+  const pairs = parseDexPairs(dexData, mint);
+  const meteoraTotals = await grab("Meteora totals",
+    () => fetchMeteoraTokenTotals(mint, nowMs, fetcher));
+  // Pool DLMM pair token/SOL terbaik dari DexScreener, lalu data
+  // fee/activeTVL aslinya dari Meteora discovery per alamat pool.
+  const dlmmPair = pairs.find((p) => p.dexId === "meteora" &&
+    p.labels.includes("DLMM") &&
+    ((p.baseMint === mint && p.quoteMint === SOL_MINT) ||
+     (p.quoteMint === mint && p.baseMint === SOL_MINT)));
+  let dlmm = null;
+  if (dlmmPair?.pairAddress && POOL_ADDR_RE.test(dlmmPair.pairAddress)) {
+    const filters = "pool_type=dlmm&&pool_address in [" + dlmmPair.pairAddress + "]";
+    const data = await grab("Meteora DLMM pool", () => fetcher(
+      "https://pool-discovery-api.datapi.meteora.ag/pools?page_size=1" +
+      "&timeframe=5m&category=trending&filter_by=" + encodeURIComponent(filters), {}, 15000));
+    const raw = (Array.isArray(data?.data) ? data.data : [])
+      .find((p) => p?.pool_address === dlmmPair.pairAddress);
+    if (raw) {
+      dlmm = meteoraPool(raw);
+      if (dlmm.token !== mint) dlmm = null; // pool token lain, jangan tempel
+      else await grab("Meteora DLMM tf30",
+        () => fetchNewPoolTf30([dlmm], nowMs, 1, CFG.newTf30CacheMin, fetcher));
+    }
+  }
+  // Harga SOL untuk konversi gate fees bila pool DLMM tidak ada.
+  let solPriceUsd = dlmm?.solPriceUsd || null;
+  if (!solPriceUsd) {
+    const solAsset = await grab("harga SOL", () => fetchJupiterAsset(SOL_MINT, fetcher));
+    solPriceUsd = num(solAsset?.usdPrice);
+  }
+  const name = safeText(jupAsset?.name || pairs[0]?.baseName || "?");
+  const symbol = safeText(jupAsset?.symbol || pairs[0]?.baseSymbol || "?", 32);
+  const mcap = num(jupAsset?.mcap ?? jupAsset?.fdv) ?? pairs[0]?.mcap ?? dlmm?.mcap ?? null;
+  const holders = num(jupAsset?.holderCount) ?? dlmm?.holders ?? null;
+  const vol24hJup = jupAsset?.stats24h
+    ? (num(jupAsset.stats24h.buyVolume) || 0) + (num(jupAsset.stats24h.sellVolume) || 0)
+    : null;
+  const vol24h = vol24hJup || pairs.reduce((a, p) => a + (p.vol24h || 0), 0) || null;
+  const orgVol = jupAsset?.stats24h
+    ? (num(jupAsset.stats24h.buyOrganicVolume) || 0) +
+      (num(jupAsset.stats24h.sellOrganicVolume) || 0) : null;
+  const narrative = narrativeScore({
+    name, symbol,
+    description: jupAsset?.description || "",
+    website: jupAsset?.website || pairs[0]?.websites?.[0] || "",
+    twitter: jupAsset?.twitter || "",
+    socials: pairs[0]?.socials || [],
+    verified: jupAsset?.isVerified === true,
+    holders, mcap, vol24h,
+    organicScore: jup?.organicScore ?? dlmm?.organicScore ?? null,
+    holderChange24h: jup?.stats24h?.holderChange ?? null,
+    organicVolShare24h: orgVol !== null && vol24hJup > 0
+      ? (orgVol / vol24hJup) * 100 : null,
+    priceChange24h: jup?.stats24h?.priceChange ?? null,
+    buyRatio5m: jup?.buyRatio5m ?? null,
+  });
+  const migration = migrationStatus(jupAsset, pairs);
+  const cand = {
+    token: mint, symbol, name, mcap,
+    liq: num(jupAsset?.liquidity) ?? pairs[0]?.liqUsd ?? null,
+    holders, vol5m: null, tx: null, buys: null, sells: null,
+    buyRatio5m: jup?.buyRatio5m ?? null,
+    priceChg5m: jup?.stats5m?.priceChange ?? null,
+    botsPct: jup?.botsPct ?? null,
+    organicScore: jup?.organicScore ?? dlmm?.organicScore ?? null,
+    topHoldersPct: jup?.topHoldersPct ?? dlmm?.topHoldersPct ?? null,
+    authorityActive: jup?.authorityActive || dlmm?.mintAuthority ||
+      dlmm?.freezeAuthority || false,
+    jup, dlmm, meteoraTotals, solPriceUsd,
+    createdAtMs: jupAsset?.createdAt ? Date.parse(jupAsset.createdAt) : null,
+  };
+  const gate = feesGateEval(cand);
+  const slow = slowrugReject(cand, [], nowMs);
+  const pairLine = dlmm
+    ? (pairReject(dlmm) ? "pool DLMM ada tapi " + pairReject(dlmm)
+      : "pool DLMM token/SOL ada (" + dlmm.pool + "), TVL " +
+        fmtUsd(dlmm.liq) + " aktif " + fmtUsd(dlmm.activeTvl) +
+        ", fee/activeTVL " +
+        (dlmm.feeActiveTvlPct !== null ? dlmm.feeActiveTvlPct.toFixed(4) + "%/5m" : "?"))
+    : "tidak ada pool DLMM token/SOL terdeteksi";
+  const wet = dlmm ? wetReject(dlmm) : null;
+  const filterLolos = !gate.reason && !slow && Boolean(dlmm) &&
+    !pairReject(dlmm) && !wet && !cand.authorityActive;
+  const lines = [
+    "🔎 ANALISIS CA — " + symbol + " (" + name + ")",
+    "CA: " + mint,
+    "Narasi: " + narrative.category + " — " + narrative.label +
+      " (skor " + narrative.score + "/100)",
+    "Alasan: " + narrative.reasons.join("; "),
+    "Catatan narasi: penilaian kata kunci meta + bukti angka, BUKAN sentimen X sungguhan.",
+    "Migrasi: " + migration.label,
+    "(" + migration.detail + ")",
+    "Angka: mcap " + fmtUsd(mcap) + " · likuiditas " + fmtUsd(cand.liq) +
+      " · holders " + (holders ?? "?") + " · volume 24j " + fmtUsd(vol24h),
+    "Harga 5m " + fmtPct(jup?.stats5m?.priceChange) + " / 1j " +
+      fmtPct(jup?.stats1h?.priceChange) + " / 24j " +
+      fmtPct(jup?.stats24h?.priceChange) + " · buy ratio 5m " +
+      (cand.buyRatio5m !== null ? cand.buyRatio5m.toFixed(1) + "%" : "?"),
+    "Organic " + (cand.organicScore !== null ? cand.organicScore.toFixed(0) : "?") +
+      " · top holder " + (cand.topHoldersPct !== null ? cand.topHoldersPct.toFixed(1) + "%" : "?") +
+      " · bots " + (cand.botsPct !== null ? cand.botsPct.toFixed(1) + "%" : "?") +
+      " · authority " + (cand.authorityActive ? "AKTIF ⚠️" : "mati"),
+    "Filter kita:",
+    feesGateLine(cand) + (gate.reason ? " — " + gate.reason : ""),
+    "Slowrug: " + (slow ? "DITOLAK — " + slow : "lolos"),
+    "Pair SOL/DLMM: " + pairLine,
+    ...(dlmm ? ["💧 Volume 30m/active TVL " +
+      (wetRatioPct(dlmm) !== null ? wetRatioPct(dlmm).toFixed(1) + "%" : "?") +
+      (wet ? " — " + wet : " (gate basah lolos)"),
+      printingLine(cand, "pump")] : []),
+    "Kesimpulan filter: " + (filterLolos
+      ? "LOLOS gate fees/TVL + slowrug + pair SOL + basah"
+      : "TIDAK LOLOS (lihat alasan di atas)") +
+      " — ini saringan, bukan saran beli.",
+    ...(errors.length ? ["Sumber gagal sebagian: " + errors.join("; ")] : []),
+    links(cand),
+  ];
+  return { mint, name, symbol, narrative, migration, gate, slow,
+    filterLolos, text: lines.join("\n") };
+}
+// Satu update Telegram -> aksi. Hanya chat yang dikonfigurasi yang
+// dilayani; chat lain dan pesan tanpa CA diabaikan.
+export function telegramUpdateAction(update, configuredChat) {
+  const msg = update?.message;
+  const chatId = msg?.chat?.id;
+  if (chatId === undefined || chatId === null)
+    return { action: "ignore", reason: "tanpa chat" };
+  if (String(chatId) !== String(configuredChat))
+    return { action: "ignore", reason: "chat asing" };
+  const mint = extractCa(msg.text || msg.caption || "");
+  if (!mint) return { action: "ignore", reason: "bukan CA" };
+  return { action: "analyze", mint, chatId };
+}
+// Polling getUpdates sekali. Offset persisten di state.tgUpdateOffset
+// (disimpan pemanggil sesudah fungsi ini, dan di sini tiap update
+// supaya analisis gagal tidak mengulang update yang sama selamanya).
+// Error polling dilempar ke pemanggil loop untuk dicatat; alert tick
+// tidak terpengaruh.
+export async function pollTelegramCa(state, deps = {}) {
+  const fetcher = deps.fetcher || fetchJson;
+  const analyzer = deps.analyzer || ((mint) => analyzeCa(mint));
+  const sender = deps.sender || ((text, chatId) => sendTelegram(text, chatId));
+  const save = deps.save || (() => saveState(state));
+  if (!deps.fetcher && (!TG_TOKEN || !TG_CHAT))
+    return { status: "tanpa-telegram", analyzed: 0 };
+  const params = new URLSearchParams({
+    timeout: "0", allowed_updates: JSON.stringify(["message"]),
+  });
+  if (state.tgUpdateOffset !== null && state.tgUpdateOffset !== undefined)
+    params.set("offset", String(state.tgUpdateOffset));
+  const data = await fetcher(
+    "https://api.telegram.org/bot" + TG_TOKEN + "/getUpdates?" + params, {}, 15000);
+  const updates = Array.isArray(data?.result) ? data.result : [];
+  let analyzed = 0, ignored = 0;
+  for (const u of updates) {
+    if (Number.isFinite(u?.update_id)) {
+      state.tgUpdateOffset = u.update_id + 1;
+      save();
+    }
+    const act = telegramUpdateAction(u, deps.chatId ?? TG_CHAT);
+    if (act.action !== "analyze") { ignored++; continue; }
+    if (analyzed >= CFG.caMaxPerPoll) { ignored++; continue; }
+    analyzed++;
+    try {
+      const res = await analyzer(act.mint);
+      await sender(typeof res === "string" ? res : res.text, act.chatId);
+    } catch (e) {
+      console.error(JSON.stringify({ ts: new Date().toISOString(),
+        ca: "analisis-gagal", mint: act.mint,
+        error: String(e?.message || e).slice(0, 200) }));
+      try {
+        await sender("🔎 Analisis CA " + act.mint +
+          " gagal: " + String(e?.message || e).slice(0, 200), act.chatId);
+      } catch { /* kirim pun gagal, jangan matikan polling */ }
+    }
+  }
+  return { status: "ok", updates: updates.length, analyzed, ignored };
+}
+
 // ---------------------------------------------------------------- telegram
-async function sendTelegram(text) {
+async function sendTelegram(text, chatId = TG_CHAT) {
   if (!TG_TOKEN || !TG_CHAT) throw new Error("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID belum diisi di .env");
   const body = JSON.stringify({
-    chat_id: TG_CHAT, text: String(text).slice(0, 4096),
+    chat_id: chatId, text: String(text).slice(0, 4096),
     disable_web_page_preview: true,
   });
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -1982,10 +2367,37 @@ async function runLoop() {
     // Tick yang lebih lama dari interval tidak langsung disusul tick
     // berikutnya tanpa jeda (menghantam API terus-menerus).
     const waitMs = Math.max(5_000, CFG.loopIntervalMs - (Date.now() - started));
+    // Sela antar-tick dipakai polling tempel CA (getUpdates) supaya
+    // balasan analisis tidak menunggu tick berikutnya. Polling hanya
+    // di sela ini (tick tidak jalan) + pegang lock yang sama, jadi
+    // state/offset tidak balapan dengan tick. Error polling dicatat,
+    // tidak mematikan loop alert.
+    const waitUntil = Date.now() + waitMs;
+    while (!stopping && Date.now() < waitUntil) {
+      if (CFG.caEnabled && TG_TOKEN && TG_CHAT) {
+        const caLock = acquireLock();
+        if (caLock) {
+          try {
+            const st = loadState();
+            const r = await pollTelegramCa(st);
+            if (r.analyzed)
+              console.log(JSON.stringify({ ts: new Date().toISOString(),
+                ca: "dianalisis", jumlah: r.analyzed }));
+          } catch (e) {
+            console.error(JSON.stringify({ ts: new Date().toISOString(),
+              ca: "polling-gagal",
+              error: String(e?.message || e).slice(0, 200) }));
+          } finally { releaseLock(caLock); }
+        }
+      }
+      const chunkMs = Math.min(CFG.caPollSec * 1000,
+        Math.max(0, waitUntil - Date.now()));
+      if (chunkMs <= 0) break;
       await new Promise((resolve) => {
-        const timer = setTimeout(() => { wake = null; resolve(); }, waitMs);
+        const timer = setTimeout(() => { wake = null; resolve(); }, chunkMs);
         wake = () => { clearTimeout(timer); wake = null; resolve(); };
       });
+    }
   }
   console.log(JSON.stringify({ ts: new Date().toISOString(), loop: "selesai" }));
 }
@@ -1995,6 +2407,11 @@ const cmd = process.argv[2] || "tick";
 if (cmd === "--loop" || cmd === "loop") await runLoop();
 else if (cmd === "tick") await runTick(false);
 else if (cmd === "--dry-run" || cmd === "dry-run") await runTick(true);
+else if (cmd === "analyze-ca" || cmd === "--analyze-ca") {
+  const mint = extractCa(process.argv[3] || "");
+  if (!mint) { console.error("Pakai: node bot.mjs analyze-ca <CA token Solana>"); process.exit(1); }
+  console.log((await analyzeCa(mint)).text);
+}
 else if (cmd === "--test" || cmd === "test") {
   await sendTelegram("✅ Tes bot alert pump Solana — koneksi Telegram OK.");
   console.log("pesan tes terkirim");
@@ -2340,9 +2757,91 @@ else if (cmd === "--test" || cmd === "test") {
   const fgCand = { mcap: 100_000, dlmm: { solPriceUsd: 100 }, meteoraTotals: fgTotals };
   feesGateEval(fgCand);
   eq("gate baris pesan tampil", feesGateLine(fgCand).includes("lolos gate fees/TVL"), true);
+
+  // 🔎 tempel CA: ekstraksi, chat asing, narasi, migrasi, polling.
+  const caMint = "FeMbDoX7R1Psc4GEcvJdsbNbZA3bfztcyDCatJVJpump";
+  eq("ca valid dikenali", extractCa("cek ini " + caMint + " dong"), caMint);
+  eq("ca dari link dikenali",
+    extractCa("https://dexscreener.com/solana/" + caMint), caMint);
+  eq("bukan ca diabaikan", extractCa("halo bot, apa kabar?"), null);
+  eq("ca terlalu pendek diabaikan", extractCa("abc123"), null);
+  eq("update chat sendiri dianalisis",
+    telegramUpdateAction({ update_id: 1, message: { chat: { id: 999 },
+      text: caMint } }, "999").action, "analyze");
+  eq("update chat asing ditolak",
+    telegramUpdateAction({ update_id: 2, message: { chat: { id: 111 },
+      text: caMint } }, "999").reason, "chat asing");
+  eq("update bukan ca diabaikan",
+    telegramUpdateAction({ update_id: 3, message: { chat: { id: 999 },
+      text: "halo" } }, "999").reason, "bukan CA");
+  const narAi = narrativeScore({ name: "Agent Swarm AI", symbol: "SWARM",
+    website: "https://x.example", twitter: "https://x.com/x", verified: true,
+    holders: 20000, mcap: 1_000_000, vol24h: 800_000, organicScore: 85,
+    holderChange24h: 5, organicVolShare24h: 45, priceChange24h: 20,
+    buyRatio5m: 62 });
+  eq("narasi ai kategori", narAi.category, "AI/agent");
+  eq("narasi ai kuat", narAi.label, "KUAT");
+  const narLemah = narrativeScore({ name: "Token Biasa", symbol: "BIASA",
+    holders: 40, mcap: 20_000, vol24h: 100, organicScore: 10,
+    holderChange24h: -20, organicVolShare24h: 2, priceChange24h: -60,
+    buyRatio5m: 20 });
+  eq("narasi tanpa kata kunci lemah", narLemah.label, "LEMAH");
+  eq("narasi tanpa kategori tidak terbaca", narLemah.category, "tidak terbaca");
+  const narDog = narrativeScore({ name: "Doge Puppy", symbol: "PUP",
+    holders: 5000, mcap: 500_000, vol24h: 100_000, organicScore: 60,
+    holderChange24h: 1, organicVolShare24h: 30 });
+  eq("narasi anjing kategori", narDog.category, "anjing");
+  const migGrad = migrationStatus(
+    { launchpad: "pump.fun", graduatedPool: "PoolGrad111", bondingCurve: 100 },
+    [{ dexId: "pumpswap", pairAddress: "PoolGrad111" },
+     { dexId: "meteora", pairAddress: "PoolDlmm111" }]);
+  eq("migrasi graduated pumpswap", migGrad.migrated, true);
+  eq("migrasi graduated label", migGrad.label.includes("PumpSwap") ||
+    migGrad.label.includes("pumpswap"), true);
+  const migCurve = migrationStatus(
+    { launchpad: "pump.fun", bondingCurve: 42.5 },
+    [{ dexId: "pumpfun", pairAddress: "Curve111" }]);
+  eq("migrasi masih bonding curve", migCurve.migrated, false);
+  eq("migrasi bonding label", migCurve.label.includes("bonding curve"), true);
+  const migDex = migrationStatus({}, [{ dexId: "raydium", pairAddress: "R1" }]);
+  eq("migrasi dex tanpa pumpfun", migDex.migrated, null);
+  eq("migrasi tanpa pool", migrationStatus({}, []).migrated, false);
+  // Polling: offset maju, chat asing/bukan CA diabaikan, balasan ke
+  // chat yang sama, error analisis tidak menghentikan polling.
+  const pollState = { tgUpdateOffset: 10 };
+  const sentCa = [];
+  let pollUrl = "";
+  const pollRes = await pollTelegramCa(pollState, {
+    chatId: "999",
+    fetcher: async (url) => { pollUrl = url; return { result: [
+      { update_id: 10, message: { chat: { id: 111 }, text: caMint } },
+      { update_id: 11, message: { chat: { id: 999 }, text: "halo" } },
+      { update_id: 12, message: { chat: { id: 999 }, text: caMint } },
+    ] }; },
+    analyzer: async (mint) => ({ text: "analisis " + mint }),
+    sender: async (text, chatId) => { sentCa.push([text, chatId]); },
+    save: () => {},
+  });
+  eq("polling offset di url", pollUrl.includes("offset=10"), true);
+  eq("polling offset maju", pollState.tgUpdateOffset, 13);
+  eq("polling satu dianalisis", pollRes.analyzed, 1);
+  eq("polling balasan chat sama", sentCa, [["analisis " + caMint, 999]]);
+  const pollState2 = { tgUpdateOffset: null };
+  const sentErr = [];
+  const pollErr = await pollTelegramCa(pollState2, {
+    chatId: "999",
+    fetcher: async () => ({ result: [
+      { update_id: 20, message: { chat: { id: 999 }, text: caMint } }] }),
+    analyzer: async () => { throw new Error("API meledak"); },
+    sender: async (text) => { sentErr.push(text); },
+    save: () => {},
+  });
+  eq("polling error analisis tetap jalan", pollErr.analyzed, 1);
+  eq("polling error dibalas", sentErr[0].includes("gagal"), true);
+  eq("polling error offset tetap maju", pollState2.tgUpdateOffset, 21);
   console.log("self-test: " + pass + " lolos, " + fail + " gagal");
   if (fail) process.exit(1);
 } else {
-  console.error("Pakai: node bot.mjs --loop | tick | --dry-run | --test | --get-chat-id | self-test");
+  console.error("Pakai: node bot.mjs --loop | tick | --dry-run | --test | --get-chat-id | analyze-ca <CA> | self-test");
   process.exit(1);
 }

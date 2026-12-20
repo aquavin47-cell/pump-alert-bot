@@ -410,3 +410,57 @@ Setelan slow rug: `SLOWRUG_ENABLED` (1), `SLOWRUG_MIN_SIGNALS` (2),
 `SLOWRUG_HISTORY_PRICE_DROP_PCT` (10),
 `SLOWRUG_HISTORY_MIN_SPAN_MIN` (30), `SLOWRUG_SAMPLE_MIN` (5),
 `SLOWRUG_HISTORY_HOURS` (6), `SLOWRUG_HISTORY_MAX_POOLS` (300).
+
+## Analisis tempel CA 🔎 (CA_*)
+
+Di chat Telegram bot yang sama, tempel contract address (CA) token
+Solana (alamat base58 32–44 karakter, boleh di dalam link
+DexScreener/GMGN), bot membalas analisisnya ke chat yang sama.
+Hanya jalan di mode `--loop` (PM2): sela antar-tick alert dipakai
+polling `getUpdates` tiap `CA_POLL_SEC` detik (default 5), offset
+update persisten di `state.json` (`tgUpdateOffset`), hanya chat
+`TELEGRAM_CHAT_ID` yang dilayani — chat lain dan pesan tanpa CA
+diabaikan. Error polling/analisis dicatat dan tidak mematikan loop
+alert. Maks `CA_MAX_PER_POLL` analisis per polling (default 3).
+Matikan dengan `CA_ANALYSIS_ENABLED=0`. Cek manual tanpa Telegram:
+`node bot.mjs analyze-ca <CA>`.
+
+Isi balasan:
+
+- **Narasi + kuat/tidak**: kategori meta dari kata kunci di
+  nama/simbol/deskripsi/socials (Jupiter + DexScreener), skor
+  0–100 label KUAT (≥70) / SEDANG (≥40) / LEMAH, dengan alasan.
+  Kategori kata kunci: **AI/agent** (ai, agent, agentic, gpt, llm,
+  neural, robot, intelligence, swarm, virtuals, sentient,
+  autonomous), **anjing** (dog, doge, shiba, inu, puppy, wif, bonk,
+  floki, corgi, husky), **kucing** (cat, kitty, meow, popcat,
+  michi, neko, kitten), **politik** (trump, biden, maga, election,
+  president, america, usa, elon, musk, kamala, vance, liberty),
+  **RWA/saham** (rwa, stock, equity, treasury, gold, silver, oil,
+  spacex, tesla, nvidia, nasdaq, securities, tokenized, xstock,
+  backed), **DeFi/infra** (swap, dex, yield, lending, vault,
+  liquidity, perp, bridge, staking, oracle, rollup, zk),
+  **gaming** (game, gaming, play, quest, rpg, metaverse, nft, arena,
+  racing), **web/3D/tech** (three, 3d, web, internet, browser,
+  render, graphics, engine, cloud, data, network, protocol),
+  **meme hewan/umum** (pepe, frog, monkey, ape, bear, bull, penguin,
+  duck, chill, moon, rocket, diamond). Bukti angka yang ikut
+  dinilai: website/socials ada, token terverifikasi, holders,
+  volume 24j terhadap mcap, organic score, perubahan holder 24j;
+  penalti untuk volume organik kecil (banyak bot/wash), harga 24j
+  jatuh tajam (distribusi), dan buy ratio 5m sell dominan. Tanpa
+  kata kunci terbaca skor dibatasi maksimal SEDANG.
+  **Jujur: ini penilaian kata kunci + angka, BUKAN membaca sentimen
+  X sungguhan** dan bukan jaminan narasi akan jalan.
+- **Status migrasi**: dari field Jupiter (`launchpad`,
+  `graduatedPool`, `bondingCurve`) + pool DexScreener — sudah
+  graduated/migrasi ke PumpSwap (atau dex pool graduated-nya),
+  masih bonding curve pump.fun (dengan %), sudah pool DEX tanpa
+  konfirmasi pump.fun, atau tidak ditemukan pool. Sumbernya
+  dinyatakan di pesan.
+- **Filter kita**: gate 🧾 fees A (total fees kumulatif pool
+  Meteora ≥1 SOL per $10rb mcap) dan TVL B (total TVL gabungan
+  pool Meteora <10% mcap), anti-slow-rug, ada/tidak pool DLMM
+  token/SOL, gate basah volume 30m/active TVL, dan skor 💸
+  printing bila pool DLMM-nya ada. Kesimpulan LOLOS/TIDAK LOLOS
+  adalah saringan, bukan saran beli.
