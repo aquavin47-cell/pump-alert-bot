@@ -1,7 +1,7 @@
 # Bot alert DLMM Solana → Telegram
 
-Khusus Meteora DLMM, alert ke bot Telegram @cekmarket001_bot, enam
-jenis berlabel jelas (lima sinyal + satu peringatan dump):
+Khusus Meteora DLMM, alert ke bot Telegram @cekmarket001_bot, tujuh
+jenis berlabel jelas (enam sinyal + satu peringatan dump):
 
 - **🆕 NEW POOL DLMM** — pool DLMM baru umur ≤60 menit, likuiditas
   ≥$5rb, tx 5m ≥5. Bukan DAMM/PumpSwap/Raydium.
@@ -88,6 +88,38 @@ jenis berlabel jelas (lima sinyal + satu peringatan dump):
   jebol tetap membuat posisi nyangkut token, dan varian flip yang
   pernah diuji untuk Meridian belum terbukti edge-nya setelah biaya.
 
+- **🟢 MIGRASI KUAT — SKOR n/100** — token pump.fun yang **sudah
+  graduated/migrated** (Jupiter `launchpad`/`graduatedPool`/
+  `bondingCurve` + pool DexScreener, sama seperti analisis tempel
+  CA), **narasi kuat** (skor narasi ≥ `MIGRASI_NARRATIVE_MIN`,
+  default 70; penilaian kata kunci meta + bukti angka yang sama
+  dengan analisis CA, bukan sentimen X sungguhan), dan lolos semua
+  filter kita: gate fees A + TVL B, anti-slow-rug, pool DLMM
+  pair token/SOL, gate volume basah, volume 5m ≥ `MIGRASI_VOL5M_MIN`
+  (default $5rb), likuiditas pool ≥$10rb, tx 5m ≥10, harga 5m
+  tidak jatuh (< `MIGRASI_PRICE5M_MIN_PCT` ditolak), **buy ratio
+  5m >50%** wajib terukur, authority aktif ditolak. Token dump
+  ditekan dari alert ini, dan token yang lolos migrasi kuat tidak
+  alert tipe entry lain di scan yang sama. Kandidat dari scan yang
+  sudah ada; enrich narasi/migrasi (Jupiter asset + DexScreener,
+  cache `MIGRASI_CACHE_MIN` menit) hanya untuk kandidat lolos
+  tahap awal, maks `MIGRASI_ENRICH_MAX` (default 8) per scan.
+  Cooldown terpisah 120 menit, maks 2/scan.
+  **Skor total 0–100 di judul/baris pertama pesan**, ambang lolos
+  `MIGRASI_SCORE_MIN` (default 70), gabungan: narasi 25 + migrasi
+  15 + gate fees/TVL 20 + volume basah 10 + printing 10 +
+  slowrug/organic 10 + buy ratio 10. Rincian komponen ditampilkan
+  di pesan. Detail lengkapnya: CA, nama/simbol, narasi + kata
+  kunci + alasan skor narasi, status migrasi + pool/dex tujuan,
+  mcap, harga 5m/1j/24j, volume 5m/30m/24j, buy ratio,
+  likuiditas, holders + perubahan 24j, top holder, dev, bots,
+  organic, authority, gate fees A angka vs minimum, TVL total B
+  vs batas + jumlah pool Meteora, slowrug, rasio gate basah,
+  printing, pool DLMM terbaik (alamat, bin_step, TVL aktif,
+  fee), 📐 range fleksibel saran bid-ask, skor + rincian, dan
+  kesimpulan. Ini **saringan kuat, bukan jaminan/saran beli
+  pasti**.
+
 - **📉 DUMP DLMM — PERINGATAN** — token ber-pool DLMM pair token/SOL
   dengan volume 5m ≥$25rb (`DUMP_VOL5M_MIN`), likuiditas pool ≥$10rb,
   tx 5m ≥15, harga jatuh tajam (5m ≤−8% `DUMP_PRICE5M_MAX_PCT`, atau
@@ -107,7 +139,7 @@ Semua tipe sinyal alert juga melewati **gate volume basah** (volume 30m pool
 **filter anti-slow-rug** (lihat bawah),
 dan semua pesan sinyal menampilkan **skor 💸 printing** (lihat bawah) serta
 **📐 saran range fleksibel** yang sama dengan bot paper: lebar range
-dari volatilitas 30m pool × pengali per tipe (new/pump ×6, reversal
+dari volatilitas 30m pool × pengali per tipe (new/pump/migrasi ×6, reversal
 ×5, curve ×14, flip ×6), dibatasi min/max persen per tipe dan plafon
 `RANGE_MAX_BINS` (default 69 bin) memakai `bin_step` pool; arah per
 strategi (bid di bawah, curve simetris, flip dua tahap). Saran ini

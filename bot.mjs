@@ -28,6 +28,10 @@
 //   pernah jadi alert; token pump tanpa pool DLMM ditolak tercatat.
 // Telegram: token dari env TELEGRAM_BOT_TOKEN, chat dari
 // TELEGRAM_CHAT_ID. Token tidak pernah dicetak/ditulis di kode.
+// 🟢 MIGRASI KUAT: token pump.fun sudah graduated/migrated, narasi
+// kuat (skor narasi >=70), lolos gate fees/TVL + slowrug + pair
+// DLMM token/SOL + gate basah + buy ratio sehat; skor total 0-100
+// + rincian komponen + detail lengkap di pesan.
 // 🔎 Tempel CA di chat Telegram yang sama (mode --loop): bot membalas
 // analisis narasi (kata kunci meta + bukti angka, BUKAN sentimen X
 // sungguhan), status migrasi pump.fun, dan filter kita (gate fees
@@ -229,6 +233,19 @@ const CFG = {
   feesGateCacheMin: numEnv("FEES_GATE_CACHE_MIN", 10),
   feesGateMaxPages: Math.floor(numEnv("FEES_GATE_MAX_PAGES", 4, 1)),
   // 🔎 analisis tempel CA di Telegram (mode --loop)
+  // 🟢 migrasi kuat (sudah migrated + narasi kuat + semua filter)
+  migrasiEnabled: boolEnv("MIGRASI_ENABLED", true),
+  migrasiNarrativeMin: numEnv("MIGRASI_NARRATIVE_MIN", 70),
+  migrasiScoreMin: numEnv("MIGRASI_SCORE_MIN", 70),
+  migrasiVol5mMin: numEnv("MIGRASI_VOL5M_MIN", 5_000),
+  migrasiMinLiq: numEnv("MIGRASI_MIN_LIQ", 10_000),
+  migrasiMinTx: numEnv("MIGRASI_MIN_TX", 10),
+  migrasiBuyRatioMin: numEnv("MIGRASI_BUY_RATIO_MIN", 50),
+  migrasiPrice5mMinPct: numEnv("MIGRASI_PRICE5M_MIN_PCT", -5, -100),
+  migrasiEnrichMax: Math.floor(numEnv("MIGRASI_ENRICH_MAX", 8)),
+  migrasiCacheMin: numEnv("MIGRASI_CACHE_MIN", 10),
+  migrasiCooldownMs: numEnv("MIGRASI_COOLDOWN_MIN", 120) * 60_000,
+  migrasiMaxPerScan: Math.floor(numEnv("MIGRASI_MAX_PER_SCAN", 2)),
   caEnabled: boolEnv("CA_ANALYSIS_ENABLED", true),
   caPollSec: numEnv("CA_POLL_SEC", 5, 2),
   caMaxPerPoll: Math.floor(numEnv("CA_MAX_PER_POLL", 3, 1)),
@@ -1326,6 +1343,7 @@ const FLEX_RANGE_DEFAULTS = {
   reversal: { volaMult: 5,  minWidthPct: 10, maxWidthPct: 40, defaultWidthPct: 30 },
   curve:    { volaMult: 14, minWidthPct: 12, maxWidthPct: 40, defaultWidthPct: 30 },
   flip:     { volaMult: 6,  minWidthPct: 12, maxWidthPct: 35, defaultWidthPct: 20 },
+  migrasi:  { volaMult: 6,  minWidthPct: 12, maxWidthPct: 45, defaultWidthPct: 30 },
 };
 export function flexRange(type, c, override = {}) {
   const d = { ...(FLEX_RANGE_DEFAULTS[type] || FLEX_RANGE_DEFAULTS.pump), ...override };
@@ -1791,6 +1809,253 @@ export async function analyzeCa(mint, nowMs = Date.now(), fetcher = fetchJson) {
   return { mint, name, symbol, narrative, migration, gate, slow,
     filterLolos, text: lines.join("\n") };
 }
+
+// ------------------------------------------------- 🟢 migrasi kuat
+// Token pump.fun sudah graduated/migrated + narasi KUAT (skor narasi
+// >= ambang, penilaian sama dengan analisis CA) + lolos semua filter
+// kita. Skor total 0-100 ditampilkan di judul pesan beserta rincian
+// komponennya. Ini saringan kuat, BUKAN jaminan/saran beli pasti.
+const migrasiCfg = () => ({
+    enabled: CFG.migrasiEnabled, narrativeMin: CFG.migrasiNarrativeMin,
+    scoreMin: CFG.migrasiScoreMin, vol5mMin: CFG.migrasiVol5mMin,
+    minLiq: CFG.migrasiMinLiq, minTx: CFG.migrasiMinTx,
+    buyRatioMin: CFG.migrasiBuyRatioMin,
+    price5mMinPct: CFG.migrasiPrice5mMinPct, cacheMin: CFG.migrasiCacheMin,
+  });
+export function migrasiPreReject(c, skipWet = false) {
+  const M = migrasiCfg();
+  if (!M.enabled) return "alert migrasi kuat mati";
+  if (!c.dlmm) return "tidak punya pool DLMM";
+  if (c.token === SOL_MINT) return "token adalah SOL";
+  const pr = pairReject(c.dlmm);
+  if (pr) return pr;
+  if (c.vol5m === null || c.vol5m === undefined || c.vol5m < M.vol5mMin)
+    return "volume 5m " + fmtUsd(c.vol5m) + " < " + fmtUsd(M.vol5mMin) + " (volume belum ada)";
+  const liq = c.dlmm.liq ?? c.liq;
+  if (liq === null || liq === undefined || liq < M.minLiq)
+    return "likuiditas pool DLMM " + fmtUsd(liq) + " < " + fmtUsd(M.minLiq);
+  if (c.tx === null || c.tx === undefined || c.tx < M.minTx)
+    return "tx 5m " + (c.tx ?? "?") + " < " + M.minTx;
+  if (c.tx > 0 && c.vol5m / c.tx > CFG.washAvgTxMax)
+    return "rata-rata " + fmtUsd(c.vol5m / c.tx) + "/tx (wash)";
+  if (c.mintAuthority || c.freezeAuthority || c.authorityActive ||
+      c.dlmm.mintAuthority || c.dlmm.freezeAuthority)
+    return "mint/freeze authority aktif";
+  const p5 = price5mOf(c);
+  if (p5 !== null && p5 < M.price5mMinPct)
+    return "harga 5m " + fmtPct(p5) + " sedang jatuh (bukan migrasi kuat)";
+  if (!skipWet) {
+    const wet = wetReject(c.dlmm);
+    if (wet) return wet;
+  }
+  return null;
+}
+const dexPairsCache = new Map(); // token -> {atMs, pairs}
+export async function enrichMigrasiCandidate(c, nowMs, fetcher = fetchJson) {
+  const M = migrasiCfg();
+  if (!c.jupAsset) {
+    try { c.jupAsset = await fetchJupiterAsset(c.token, fetcher); }
+    catch { c.jupAsset = null; }
+    const j = parseJupiter(c.jupAsset);
+    if (j) {
+      c.jup = j;
+      if (c.botsPct === null || c.botsPct === undefined) c.botsPct = j.botsPct;
+      if (c.organicScore === null || c.organicScore === undefined) c.organicScore = j.organicScore;
+      if (c.topHoldersPct === null || c.topHoldersPct === undefined) c.topHoldersPct = j.topHoldersPct;
+      if (j.authorityActive) c.authorityActive = true;
+      if (c.buyRatio5m === null || c.buyRatio5m === undefined) c.buyRatio5m = j.buyRatio5m;
+    }
+  }
+  let pairs = null;
+  const hit = dexPairsCache.get(c.token);
+  if (hit && M.cacheMin > 0 && nowMs - hit.atMs < M.cacheMin * 60000) pairs = hit.pairs;
+  else {
+    try {
+      const data = await fetcher(
+        "https://api.dexscreener.com/token-pairs/v1/solana/" +
+        encodeURIComponent(c.token), {}, 15000);
+      pairs = parseDexPairs(data, c.token);
+    } catch { pairs = []; }
+    dexPairsCache.set(c.token, { atMs: nowMs, pairs });
+    if (dexPairsCache.size > 200)
+      for (const k of [...dexPairsCache.keys()].slice(0, dexPairsCache.size - 200))
+        dexPairsCache.delete(k);
+  }
+  c.dexPairs = pairs;
+  const asset = c.jupAsset || {};
+  c.name = safeText(asset.name || pairs[0]?.baseName || c.name || c.symbol || "?");
+  if (asset.symbol) c.symbol = safeText(asset.symbol, 32);
+  if ((c.mcap === null || c.mcap === undefined) && num(asset.mcap ?? asset.fdv) !== null)
+    c.mcap = num(asset.mcap ?? asset.fdv);
+  if ((c.holders === null || c.holders === undefined) && num(asset.holderCount) !== null)
+    c.holders = num(asset.holderCount);
+  const vol24Jup = asset.stats24h
+    ? (num(asset.stats24h.buyVolume) || 0) + (num(asset.stats24h.sellVolume) || 0) : null;
+  const vol24h = vol24Jup || pairs.reduce((s, x) => s + (x.vol24h || 0), 0) || null;
+  const orgVol = asset.stats24h
+    ? (num(asset.stats24h.buyOrganicVolume) || 0) +
+      (num(asset.stats24h.sellOrganicVolume) || 0) : null;
+  c.migrasiDetail = {
+    vol24h,
+    holderChange24h: c.jup?.stats24h?.holderChange ?? null,
+    organicVolShare24h: orgVol !== null && vol24Jup > 0 ? orgVol / vol24Jup * 100 : null,
+    devPct: c.dlmm?.devBalancePct ?? num(asset.audit?.devBalancePercentage) ?? null,
+    price1h: price1hOf(c), price24h: c.jup?.stats24h?.priceChange ?? null,
+    dexes: [...new Set(pairs.map((x) => x.dexId).filter(Boolean))],
+  };
+  c.narrative = narrativeScore({
+    name: c.name, symbol: c.symbol, description: asset.description || "",
+    website: asset.website || pairs[0]?.websites?.[0] || "",
+    twitter: asset.twitter || "", socials: pairs[0]?.socials || [],
+    verified: asset.isVerified === true,
+    holders: c.holders, mcap: c.mcap, vol24h,
+    organicScore: c.organicScore ?? c.dlmm?.organicScore ?? null,
+    holderChange24h: c.migrasiDetail.holderChange24h,
+    organicVolShare24h: c.migrasiDetail.organicVolShare24h,
+    priceChange24h: c.migrasiDetail.price24h,
+    buyRatio5m: buyRatioOf(c),
+  });
+  c.migration = migrationStatus(c.jupAsset, pairs);
+  return c;
+}
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+// Skor total 0-100: narasi 25 + migrasi 15 + gate fees/TVL 20 +
+// volume basah 10 + printing 10 + slowrug/organic 10 + buy ratio 10.
+export function migrasiScore(c) {
+  const M = migrasiCfg();
+  const nar = c.narrative?.score ?? 0;
+  const g = c.feesGate || feesGateEval(c).info;
+  const feesRatio = g && g.minFeesSol > 0 ? g.feesSol / g.minFeesSol : 0;
+  const tvlShare = g && g.tvlMaxUsd > 0 ? g.tvlUsd / g.tvlMaxUsd : 1;
+  const gatePts = g
+    ? (6 + 4 * clamp01((feesRatio - 1) / 2)) + (5 + 5 * clamp01(1 - tvlShare))
+    : 0;
+  const wetRatio = wetRatioPct(c.dlmm || c);
+  const wetMin = CFG.wetVolTvl30MinPct;
+  const wetPts = wetRatio === null ? 0
+    : wetMin > 0 ? 5 + 5 * clamp01((wetRatio - wetMin) / Math.max(1, 50 - wetMin))
+    : 10 * clamp01(wetRatio / 50);
+  const print = printingScore(c, "migrasi");
+  const printPts = print
+    ? 10 * clamp01(print.pctPerHour / Math.max(0.01, CFG.printKuatPctHour * 2)) : 0;
+  const organic = c.organicScore ?? c.dlmm?.organicScore ?? null;
+  const bots = c.botsPct ?? null, top = c.topHoldersPct ?? c.dlmm?.topHoldersPct ?? null;
+  const dev = c.migrasiDetail?.devPct ?? c.dlmm?.devBalancePct ?? null;
+  const organicPts = (organic === null ? 0 : 6 * clamp01(organic / 100)) +
+    (bots === null ? 1 : 2 * clamp01(1 - bots / 50)) +
+    (top === null ? 0.5 : 1 * clamp01(1 - top / 60)) +
+    (dev === null ? 0.5 : 1 * clamp01(1 - dev / 10));
+  const buy = buyRatioOf(c);
+  const buyPts = buy === null ? 0 : 4 + 6 * clamp01((buy - M.buyRatioMin) / 25);
+  const components = [
+    { key: "narasi", label: "Narasi", points: 25 * clamp01(nar / 100), max: 25,
+      detail: (c.narrative?.category || "?") + " " + nar + "/100" },
+    { key: "migrasi", label: "Migrasi", points: c.migration?.migrated === true ? 15 : 0,
+      max: 15, detail: c.migration?.label || "belum terkonfirmasi" },
+    { key: "gateFeesTvl", label: "Gate fees/TVL", points: gatePts, max: 20,
+      detail: g ? "fees " + g.feesSol.toFixed(2) + "/" + g.minFeesSol.toFixed(2) +
+        " SOL · TVL " + fmtUsd(g.tvlUsd) + "/" + fmtUsd(g.tvlMaxUsd) : "data gate tidak ada" },
+    { key: "basah", label: "Volume basah", points: wetPts, max: 10,
+      detail: "vol30m/activeTVL " + (wetRatio === null ? "?" : wetRatio.toFixed(1) + "%") },
+    { key: "printing", label: "Printing", points: printPts, max: 10,
+      detail: print ? print.label + " " + print.pctPerHour.toFixed(2) + "%/jam" : "data printing tidak ada" },
+    { key: "slowrugOrganic", label: "Slowrug/organic", points: organicPts, max: 10,
+      detail: "organic " + (organic === null ? "?" : organic.toFixed(0)) +
+        " · bots " + (bots === null ? "?" : bots.toFixed(1) + "%") },
+    { key: "buyRatio", label: "Buy ratio", points: buyPts, max: 10,
+      detail: buy === null ? "tidak tersedia" : buy.toFixed(1) + "%" },
+  ].map((x) => ({ ...x, points: Math.round(x.points * 10) / 10 }));
+  const total = Math.max(0, Math.min(100,
+    Math.round(components.reduce((s, x) => s + x.points, 0))));
+  return { total, components, min: M.scoreMin };
+}
+export function migrasiReject(c, historyPoints = [], nowMs = Date.now(), opts = {}) {
+  const M = migrasiCfg();
+  const pre = migrasiPreReject(c);
+  if (pre) return pre;
+  const dump = dumpDetect(c);
+  if (dump) return dump + " — token dump ditekan dari migrasi kuat";
+  const p5 = price5mOf(c);
+  if (p5 === null) return "harga 5m tidak tersedia (arah tidak terverifikasi)";
+  const buy = buyRatioOf(c);
+  if (buy === null) return "buy ratio 5m tidak tersedia";
+  if (buy <= M.buyRatioMin)
+    return "buy ratio 5m " + buy.toFixed(1) + "% <= " + M.buyRatioMin + "% (belum sehat)";
+  if (!c.migration) return "status migrasi belum dienrich";
+  if (c.migration.migrated !== true)
+    return "belum migrasi kuat: " + c.migration.label;
+  if (!c.narrative) return "narasi belum dienrich";
+  if (c.narrative.score < M.narrativeMin)
+    return "narasi " + c.narrative.category + " skor " + c.narrative.score +
+      " < " + M.narrativeMin + " (belum kuat)";
+  if (!opts.externalGates) {
+    const slow = slowrugReject(c, historyPoints, nowMs);
+    if (slow) return slow;
+    const gate = feesGateReject(c);
+    if (gate) return gate;
+  }
+  c.migrasiScore = migrasiScore(c);
+  if (c.migrasiScore.total < M.scoreMin)
+    return "skor total migrasi " + c.migrasiScore.total + " < " + M.scoreMin;
+  return null;
+}
+export function migrasiMessage(c, nowMs) {
+  const s = c.migrasiScore || migrasiScore(c);
+  c.migrasiScore = s;
+  const d = c.migrasiDetail || {};
+  const g = c.feesGate || feesGateEval(c).info;
+  const wetRatio = wetRatioPct(c.dlmm || c);
+  const top = c.topHoldersPct ?? c.dlmm?.topHoldersPct ?? null;
+  const organic = c.organicScore ?? c.dlmm?.organicScore ?? null;
+  const lines = [
+    "🟢 MIGRASI KUAT — SKOR " + s.total + "/100 — " + safeSymbol(c) +
+      (c.name && c.name !== c.symbol ? " (" + safeText(c.name) + ")" : ""),
+    "Rincian skor: " + s.components.map((x) =>
+      x.label + " " + x.points + "/" + x.max).join(" · "),
+    "Narasi: " + (c.narrative?.category || "?") + " — " +
+      (c.narrative?.label || "?") + " (skor narasi " +
+      (c.narrative?.score ?? "?") + "/100)" +
+      ((c.narrative?.keywords || []).length
+        ? " · kata kunci: " + c.narrative.keywords.join(", ") : ""),
+    "Alasan narasi: " + ((c.narrative?.reasons || []).join("; ") || "?") +
+      " (kata kunci meta + angka, bukan sentimen X sungguhan)",
+    "Migrasi: " + (c.migration?.label || "?") +
+      (c.migration?.detail ? " (" + c.migration.detail + ")" : ""),
+    "MCap " + fmtUsd(c.mcap) + " · likuiditas " + fmtUsd(c.liq ?? c.dlmm?.liq) +
+      " · holders " + (c.holders ?? "?") +
+      (d.holderChange24h !== null && d.holderChange24h !== undefined
+        ? " (" + fmtPct(d.holderChange24h) + " 24j)" : ""),
+    "Harga 5m " + fmtPct(price5mOf(c)) + " / 1j " + fmtPct(d.price1h ?? price1hOf(c)) +
+      " / 24j " + fmtPct(d.price24h ?? c.jup?.stats24h?.priceChange) +
+      " · buy ratio 5m " + (buyRatioOf(c)?.toFixed(1) ?? "?") + "%",
+    "Volume 5m " + fmtUsd(c.vol5m) + " / 30m " + fmtUsd(c.dlmm?.tf30?.volume) +
+      " / 24j " + fmtUsd(d.vol24h) + " · tx 5m " + (c.tx ?? "?") +
+      (c.buys !== null && c.buys !== undefined ? " (buy " + c.buys + " / sell " + c.sells + ")" : ""),
+    "Top holder " + (top === null ? "?" : top.toFixed(1) + "%") +
+      " · dev " + (d.devPct === null || d.devPct === undefined ? "?" : d.devPct.toFixed(2) + "%") +
+      " · bots " + (c.botsPct === null || c.botsPct === undefined ? "?" : c.botsPct.toFixed(1) + "%") +
+      " · organic " + (organic === null ? "?" : organic.toFixed(0)) +
+      " · authority " + (c.authorityActive || c.mintAuthority || c.freezeAuthority ? "AKTIF ⚠️" : "mati"),
+    feesGateLine(c),
+    "Slowrug: lolos · 💧 volume 30m/active TVL " +
+      (wetRatio === null ? "?" : wetRatio.toFixed(1) + "%") + " (gate basah lolos)",
+    ...(c.dlmm ? ["Pool DLMM terbaik: " + c.dlmm.pool +
+      " · bin_step " + (c.dlmm.binStep ?? "?") +
+      " · TVL " + fmtUsd(c.dlmm.liq) + " (aktif " + fmtUsd(c.dlmm.activeTvl) + ")" +
+      " · fee/activeTVL " +
+      (c.dlmm.feeActiveTvlPct !== null && c.dlmm.feeActiveTvlPct !== undefined
+        ? c.dlmm.feeActiveTvlPct.toFixed(4) + "%/5m" : "?") +
+      " · umur pool " + fmtAge(c.dlmm.createdAtMs ? nowMs - c.dlmm.createdAtMs : null)] : []),
+    flexRangeLine("migrasi", c, { maxBins: CFG.rangeMaxBins, volaMult: FLEX_RANGE_DEFAULTS.migrasi.volaMult * CFG.rangeVolaMultScale }),
+    printingLine(c, "migrasi"),
+    "Kesimpulan: LOLOS saringan migrasi kuat (skor " + s.total +
+      "/100, ambang " + s.min + ") — saringan kuat, bukan jaminan/saran beli pasti.",
+    "CA: " + c.token,
+    links(c),
+  ];
+  return lines.join("\n");
+}
+
 // Satu update Telegram -> aksi. Hanya chat yang dikonfigurasi yang
 // dilayani; chat lain dan pesan tanpa CA diabaikan.
 export function telegramUpdateAction(update, configuredChat) {
@@ -1993,7 +2258,7 @@ async function runTick(dryRun) {
     for (const c of newPoolCandidates) c.dlmm = dlmmByToken.get(c.token) || c;
     const uniq = [...byToken.values()];
 
-    const alerts = [], rejected = { pump: {}, newPool: {}, reversal: {}, curve: {}, flip: {}, dump: {} };
+    const alerts = [], rejected = { pump: {}, newPool: {}, reversal: {}, curve: {}, flip: {}, dump: {}, migrasi: {} };
     const bump = (bag, reason) => { const k = reason.replace(/[0-9][0-9.,]*/g, "N"); bag[k] = (bag[k] || 0) + 1; };
     // Tahap 1: filter dasar per tipe. Reversal tahap 1 tanpa buy ratio
     // (butuh Jupiter), dinilai penuh setelah enrich.
@@ -2101,6 +2366,27 @@ async function runTick(dryRun) {
     flipPre.sort((a, b) =>
       (b.dlmm.tf30.feeActiveTvlPct ?? 0) - (a.dlmm.tf30.feeActiveTvlPct ?? 0));
     const flipPreDedup = [...new Map(flipPre.map((c) => [c.token, c])).values()];
+    // 🟢 Kandidat migrasi kuat tahap 1 dari scan yang sama: pool
+    // DLMM token/SOL, volume ada, harga tidak jatuh, gate basah.
+    // Data 30m yang belum ada diambil per alamat pool (terbatas).
+    const migrasiPreWet = uniq.filter((c) => !migrasiPreReject(c, true))
+      .sort((x, y) => (y.vol5m ?? 0) - (x.vol5m ?? 0));
+    if (CFG.wetVolTvl30MinPct > 0) {
+      const needTf30 = migrasiPreWet
+        .filter((c) => c.dlmm.tf30?.volume === null || c.dlmm.tf30?.volume === undefined)
+        .slice(0, CFG.migrasiEnrichMax).map((c) => c.dlmm);
+      if (needTf30.length) {
+        const r = await fetchNewPoolTf30(needTf30, nowMs,
+          CFG.migrasiEnrichMax, CFG.newTf30CacheMin);
+        sources.migrasiTf30 = r.status + " fetched=" + r.fetched +
+          " cache=" + r.cacheHits + " perlu=" + needTf30.length;
+      }
+    }
+    const migrasiPre = [];
+    for (const c of migrasiPreWet) {
+      const mr = migrasiPreReject(c);
+      if (!mr) migrasiPre.push(c); else bump(rejected.migrasi, mr);
+    }
     // Enrich Jupiter hanya kandidat yang lolos tahap 1: buy ratio,
     // bots, organic, bleed untuk slow rug semua tipe. Kuota per tipe
     // (total maks 40) supaya pump/new yang ramai tidak menghabiskan
@@ -2108,15 +2394,18 @@ async function runTick(dryRun) {
     // curve/flip tanpa bots/buy-ratio = lolos tanpa cek itu).
     const enrichTokens = [...new Map(
       [...pumpPass.slice(0, 12), ...dumpPre.slice(0, 6), ...newPass.slice(0, 8), ...revPre.slice(0, 8),
-        ...curvePreDedup.slice(0, 6), ...flipPreDedup.slice(0, 6)]
+        ...curvePreDedup.slice(0, 6), ...flipPreDedup.slice(0, 6),
+        ...migrasiPre.slice(0, CFG.migrasiEnrichMax)]
         .map((c) => [c.token, c])).values()];
     let jupOk = 0;
     for (const c of enrichTokens) {
       let rateLimited = false;
       try {
-        const j = await fetchJupiter(c.token);
+        const asset = await fetchJupiterAsset(c.token);
+        const j = parseJupiter(asset);
         if (j) {
           jupOk++;
+          c.jupAsset = asset;
           c.jup = j; c.botsPct = j.botsPct; c.organicScore = j.organicScore;
           c.topHoldersPct = j.topHoldersPct; c.authorityActive = j.authorityActive;
           c.buyRatio5m = j.buyRatio5m;
@@ -2153,6 +2442,17 @@ async function runTick(dryRun) {
       if (e && e !== c) for (const k of ["jup", "botsPct", "organicScore", "topHoldersPct", "authorityActive", "buyRatio5m", "meteoraTotals"])
         if (c[k] === null || c[k] === undefined) c[k] = e[k];
     }
+    // 🟢 Enrich narasi/migrasi hanya kandidat migrasi tahap 1
+    // (terbatas + cache DexScreener); gagal = kandidat itu ditolak
+    // di penilaian narasi/migrasi, tipe lain jalan terus.
+    let migrasiEnrichOk = 0;
+    for (const c of migrasiPre.slice(0, CFG.migrasiEnrichMax)) {
+      try { await enrichMigrasiCandidate(c, nowMs); migrasiEnrichOk++; }
+      catch { /* best-effort, dinilai dari data yang ada */ }
+      await sleep(150);
+    }
+    sources.migrasiEnrich = migrasiEnrichOk + "/" +
+      Math.min(migrasiPre.length, CFG.migrasiEnrichMax);
     // Tahap 2: slow rug untuk SEMUA tipe + reversal penuh.
     let slowrugDitolak = 0, feesGateDitolak = 0;
     const feesGateOf = (c) => {
@@ -2178,14 +2478,40 @@ async function runTick(dryRun) {
       dumpTokens.add(c.token);
       alerts.push({ type: "dump", c, text: dumpMessage(c, nowMs) });
     }
+    // 🟢 Migrasi kuat dinilai sebelum tipe entry lain: token yang
+    // lolos mendapat alert detail ini, bukan alert pump/reversal
+    // yang lebih tipis di scan yang sama. Token dump ditekan.
+    const migrasiTokens = new Set();
+    let migrasiTerdekat = null;
+    for (const c of migrasiPre.slice(0, CFG.migrasiEnrichMax)) {
+      if (dumpTokens.has(c.token)) { bump(rejected.migrasi, "dump terdeteksi"); continue; }
+      const mr = migrasiReject(c, state.history?.[c.dlmm?.pool] || [], nowMs,
+        { externalGates: true }) || slowrugOf(c) || feesGateOf(c) ||
+        (c.migrasiScore = migrasiScore(c),
+         c.migrasiScore.total < CFG.migrasiScoreMin
+           ? "skor total migrasi " + c.migrasiScore.total + " < " + CFG.migrasiScoreMin
+           : null);
+      if (mr) {
+        bump(rejected.migrasi, mr);
+        if (!migrasiTerdekat) migrasiTerdekat = { symbol: c.symbol,
+          narasi: c.narrative?.score ?? null,
+          migrasi: c.migration?.label || null,
+          skor: c.migrasiScore?.total ?? null, alasan: mr };
+      } else {
+        migrasiTokens.add(c.token);
+        alerts.push({ type: "migrasi", c, text: migrasiMessage(c, nowMs) });
+      }
+    }
     for (const c of pumpPass) {
       if (dumpTokens.has(c.token)) { bump(rejected.pump, "dump terdeteksi, bukan pump"); continue; }
+      if (migrasiTokens.has(c.token)) { bump(rejected.pump, "sudah alert migrasi kuat"); continue; }
       const sr = pumpReject(c, true) || slowrugOf(c) || feesGateOf(c);
       if (sr) bump(rejected.pump, sr);
       else alerts.push({ type: "pump", c, text: pumpMessage(c, nowMs) });
     }
     for (const c of newPass) {
       if (dumpTokens.has(c.token)) { bump(rejected.newPool, "dump terdeteksi"); continue; }
+      if (migrasiTokens.has(c.token)) { bump(rejected.newPool, "sudah alert migrasi kuat"); continue; }
       const sr = newPoolReject(c, nowMs) || slowrugOf(c, c.pool) || feesGateOf(c);
       if (sr) bump(rejected.newPool, sr);
       else alerts.push({ type: "new", c, text: newPoolMessage(c, nowMs) });
@@ -2199,7 +2525,8 @@ async function runTick(dryRun) {
         if (!reversalTerdekat)
           reversalTerdekat = { symbol: c.symbol, turunDariHighPct: +c.dropFromHighPct.toFixed(1),
             vol5m: Math.round(c.vol5m ?? 0), alasan: rr };
-      } else if (!pumpTokens.has(c.token))
+      } else if (!pumpTokens.has(c.token) && !migrasiTokens.has(c.token) &&
+          !dumpTokens.has(c.token))
         alerts.push({ type: "reversal", c, text: reversalMessage(c, nowMs) });
     }
     if (!reversalTerdekat && revInBand.length) {
@@ -2254,11 +2581,13 @@ async function runTick(dryRun) {
     for (const c of uniq)
       if (!c.dlmm && c.vol5m !== null && c.vol5m >= CFG.pumpVol5mMin)
         bump(rejected.pump, "tidak punya pool DLMM");
-    const sortKey = (a) => (a.type === "dump" ? 1e12 : 0) + (a.c.vol5m ?? (a.type === "curve" || a.type === "flip" ? 20_000 : 0));
+    const sortKey = (a) => (a.type === "dump" ? 1e12 : a.type === "migrasi" ? 5e11 : 0) +
+      (a.c.migrasiScore?.total || 0) * 1000 +
+      (a.c.vol5m ?? (a.type === "curve" || a.type === "flip" ? 20_000 : 0));
     alerts.sort((a, b) => sortKey(b) - sortKey(a));
 
     let sent = 0, gagalKirim = 0, skippedCooldown = 0,
-      sentReversal = 0, sentCurve = 0, sentFlip = 0, sentDump = 0;
+      sentReversal = 0, sentCurve = 0, sentFlip = 0, sentDump = 0, sentMigrasi = 0;
     for (const a of alerts) {
       if (sent >= CFG.maxPerScan) break;
       // Telegram sedang gagal (token/chat/429): jangan coba semua
@@ -2268,11 +2597,13 @@ async function runTick(dryRun) {
       if (a.type === "curve" && sentCurve >= CFG.curveMaxPerScan) continue;
       if (a.type === "flip" && sentFlip >= CFG.flipMaxPerScan) continue;
       if (a.type === "dump" && sentDump >= CFG.dumpMaxPerScan) continue;
+      if (a.type === "migrasi" && sentMigrasi >= CFG.migrasiMaxPerScan) continue;
       const key = a.type + ":" + (a.type === "new" ? a.c.pool : a.c.token);
       const cooldown = a.type === "reversal" ? CFG.revCooldownMs
         : a.type === "curve" ? CFG.curveCooldownMs
         : a.type === "flip" ? CFG.flipCooldownMs
-        : a.type === "dump" ? CFG.dumpCooldownMs : CFG.cooldownMs;
+        : a.type === "dump" ? CFG.dumpCooldownMs
+        : a.type === "migrasi" ? CFG.migrasiCooldownMs : CFG.cooldownMs;
       if (state.alerted[key] && nowMs - state.alerted[key] < cooldown) { skippedCooldown++; continue; }
       if (dryRun) {
         // Dry-run TIDAK menulis cooldown: alert yang sama harus tetap
@@ -2302,11 +2633,12 @@ async function runTick(dryRun) {
       if (a.type === "curve") sentCurve++;
       if (a.type === "flip") sentFlip++;
       if (a.type === "dump") sentDump++;
+      if (a.type === "migrasi") sentMigrasi++;
     }
     // Bersihkan cooldown lama.
     for (const k of Object.keys(state.alerted))
       if (nowMs - state.alerted[k] >
-          Math.max(CFG.cooldownMs, CFG.revCooldownMs, CFG.curveCooldownMs, CFG.flipCooldownMs, CFG.dumpCooldownMs) * 4)
+          Math.max(CFG.cooldownMs, CFG.revCooldownMs, CFG.curveCooldownMs, CFG.flipCooldownMs, CFG.dumpCooldownMs, CFG.migrasiCooldownMs) * 4)
         delete state.alerted[k];
     saveState(state);
 
@@ -2319,6 +2651,8 @@ async function runTick(dryRun) {
       lolosCurve: alerts.filter((a) => a.type === "curve").length,
       lolosFlip: alerts.filter((a) => a.type === "flip").length,
       lolosDump: alerts.filter((a) => a.type === "dump").length,
+      lolosMigrasi: alerts.filter((a) => a.type === "migrasi").length,
+      migrasiTerdekat,
       slowrugDitolak, feesGateDitolak, reversalTerdekat, curveTerdekat, flipTerdekat,
       poolRiwayat: Object.keys(state.history || {}).length,
       terkirim: sent, gagalKirim, skipCooldown: skippedCooldown, rejected,
@@ -2839,6 +3173,55 @@ else if (cmd === "--test" || cmd === "test") {
   eq("polling error analisis tetap jalan", pollErr.analyzed, 1);
   eq("polling error dibalas", sentErr[0].includes("gagal"), true);
   eq("polling error offset tetap maju", pollState2.tgUpdateOffset, 21);
+
+  // 🟢 migrasi kuat: migrated + narasi kuat + semua filter + skor.
+  const migBase = { ...revBase, token: fakeAddr(70), symbol: "SWARM",
+    name: "Agent Swarm AI", vol5m: 80_000, tx: 120, buys: 80, sells: 40,
+    priceChg5m: 4, buyRatio5m: 66, mcap: 1_000_000, holders: 20000,
+    botsPct: 8, organicScore: 85, topHoldersPct: 18,
+    narrative: narrativeScore({ name: "Agent Swarm AI", symbol: "SWARM",
+      website: "https://x.example", twitter: "https://x.com/x", verified: true,
+      holders: 20000, mcap: 1_000_000, vol24h: 800_000, organicScore: 85,
+      holderChange24h: 5, organicVolShare24h: 45, priceChange24h: 20,
+      buyRatio5m: 66 }),
+    migration: migrationStatus(
+      { launchpad: "pump.fun", graduatedPool: "PoolGrad111", bondingCurve: 100 },
+      [{ dexId: "pumpswap", pairAddress: "PoolGrad111" }]),
+    migrasiDetail: { vol24h: 800_000, holderChange24h: 5,
+      organicVolShare24h: 45, devPct: 0.5, price1h: 8, price24h: 20,
+      dexes: ["pumpswap", "meteora"] },
+    jup: { stats1h: { priceChange: 8, liquidityChange: 4, holderChange: 1 },
+      stats6h: { priceChange: 12, liquidityChange: 6, holderChange: 3 },
+      stats24h: { priceChange: 20, liquidityChange: 8, holderChange: 5 } },
+    meteoraTotals: { feesUsd: 20_000, tvlUsd: 40_000, pools: 3, truncated: false },
+    dlmm: { ...revBase.dlmm, pool: fakeAddr(71), liq: 60_000, activeTvl: 50_000,
+      solPriceUsd: 100, feeActiveTvlPct: 0.05, binStep: 20,
+      tf30: { volume: 25_000, volatility: 3 } } };
+  eq("migrasi narasi kuat", migBase.narrative.score >= 70, true);
+  eq("migrasi lolos", migrasiReject({ ...migBase }, [], nowT), null);
+  const migScore = migrasiScore({ ...migBase, feesGate: null });
+  eq("migrasi skor total 0-100", migScore.total >= 70 && migScore.total <= 100, true);
+  eq("migrasi skor komponen 7", migScore.components.length, 7);
+  eq("migrasi skor komponen maks 100",
+    migScore.components.reduce((s, x) => s + x.max, 0), 100);
+  eq("migrasi belum migrasi ditolak", (migrasiReject({ ...migBase,
+    migration: migrationStatus({ launchpad: "pump.fun", bondingCurve: 42 },
+      [{ dexId: "pumpfun", pairAddress: "Curve111" }]) }, [], nowT) || "")
+    .includes("belum migrasi"), true);
+  eq("migrasi narasi lemah ditolak", (migrasiReject({ ...migBase,
+    narrative: narrativeScore({ name: "Token Biasa", symbol: "BIASA",
+      holders: 40, mcap: 20_000, vol24h: 100, organicScore: 10 }) }, [], nowT) || "")
+    .includes("narasi"), true);
+  eq("migrasi dump ditekan", migrasiReject({ ...migBase, priceChg5m: -18,
+    buyRatio5m: 25, jup: { stats1h: { priceChange: -30 } } }, [], nowT) !== null, true);
+  eq("migrasi buy ratio lemah ditolak",
+    migrasiReject({ ...migBase, buyRatio5m: 45 }, [], nowT) !== null, true);
+  const migMsg = migrasiMessage({ ...migBase }, nowT);
+  eq("migrasi pesan judul skor", migMsg.split("\n")[0].startsWith("🟢 MIGRASI KUAT — SKOR "), true);
+  eq("migrasi pesan detail lengkap", ["Rincian skor:", "Narasi:", "kata kunci:",
+    "Migrasi:", "MCap", "Harga 5m", "Volume 5m", "Top holder", "Fees Meteora total",
+    "Slowrug: lolos", "Pool DLMM terbaik:", "Range fleksibel", "Printing",
+    "Kesimpulan:", "CA: "].every((x) => migMsg.includes(x)), true);
   console.log("self-test: " + pass + " lolos, " + fail + " gagal");
   if (fail) process.exit(1);
 } else {
