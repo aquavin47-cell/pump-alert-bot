@@ -84,7 +84,8 @@ jenis berlabel jelas:
   jebol tetap membuat posisi nyangkut token, dan varian flip yang
   pernah diuji untuk Meridian belum terbukti edge-nya setelah biaya.
 
-Semua tipe alert juga melewati **filter anti-slow-rug** (lihat bawah).
+Semua tipe alert juga melewati **filter anti-slow-rug** (lihat bawah),
+dan semua pesan menampilkan **skor 💸 printing** (lihat bawah).
 
 Ambang di atas sudah dilonggarkan atas perintah Mulyo (dari volume
 $100rb, likuiditas new pool $10rb, umur 30 menit, cooldown 30 menit).
@@ -187,6 +188,40 @@ stable (USDC, USDT, PYUSD, USD1, USDG, FDUSD, DAI, USDS, USDE, USDY,
 UXD, CASH). Matikan dengan `PAIR_SOL_ONLY=0` di `.env`, lalu restart
 PM2.
 
+## Skor printing 💸 (PRINT_*, informatif)
+
+Yang printing bukan likuiditas total, tapi fee/activeTVL tinggi +
+active TVL cukup kecil supaya porsi modal berarti + volume deras
+(sudah tercermin di fee/activeTVL). Setiap pesan alert (🆕 🚀 ♻️ 🎣
+🔄) menampilkan satu baris skor printing untuk modal acuan
+`PRINT_MODAL_SOL` (default 1 SOL):
+
+- Fee rate per jam dari fee/activeTVL timeframe tipe alert: curve
+  dan flip memakai %/30m ×2, new pool/pump/reversal memakai %/5m
+  ×12.
+- Harga SOL dari data pool Meteora (sisi SOL `token_x/token_y.price`,
+  terprobe live 20 Des 2026), fallback env `PRINT_SOL_PRICE_USD`
+  bila data pool tidak punya harga SOL; sumber harga dinyatakan di
+  pesan.
+- Porsi aktif = modalUSD / (activeTVL + modalUSD); estimasi fee/jam
+  = modalUSD × fee rate/jam × activeTVL/(activeTVL+modalUSD),
+  ditampilkan dalam USD/jam dan %/jam modal.
+- Label dari %/jam modal: **💸 KUAT** ≥0,3%/jam
+  (`PRINT_KUAT_PCT_HOUR`), **SEDANG** ≥0,1%/jam
+  (`PRINT_SEDANG_PCT_HOUR`), di bawah itu **TIPIS**.
+- Catatan active TVL: di bawah $3rb (`PRINT_ACTIVE_RISK_MAX`)
+  risiko rug/slippage, $5–20rb (`PRINT_ACTIVE_SWEET_MIN/MAX`) manis
+  untuk modal 1 SOL, di atas $100rb (`PRINT_ACTIVE_REMAH_MIN`)
+  porsi modal remah.
+
+Skor ini **informatif saja dan tidak mengubah kriteria lolos alert
+mana pun**. Estimasi kasar sebelum impermanent loss, dengan asumsi
+modal aktif penuh di bin yang dilewati harga (bid di bawah harga
+atau range lebar menerima fee lebih kecil dari estimasi ini), dan
+fee bisa berhenti kapan saja saat volume mati atau harga keluar
+range. Fee rate sesaat (5m/30m) juga bisa melonjak sesaat lalu
+hilang — label KUAT bukan jaminan hasil.
+
 ## Filter anti-slow-rug (SLOWRUG_*)
 
 Slow rug = likuiditas dikuras pelan-pelan, bukan sekali cabut: harga
@@ -267,6 +302,12 @@ fee/activeTVL %/30m), `FLIP_RANGE_WIDTH_MIN_PCT` (15),
 `FLIP_MAX_PER_SCAN` (2). Data flip dari daftar pool 30m + range 24j
 yang sama dengan curve + Jupiter stats 1j/6j saat enrich + riwayat
 harga state bila cukup.
+
+Setelan printing: `PRINT_MODAL_SOL` (1), `PRINT_SOL_PRICE_USD`
+(kosong = harga SOL dari data Meteora), `PRINT_KUAT_PCT_HOUR` (0.3),
+`PRINT_SEDANG_PCT_HOUR` (0.1), `PRINT_ACTIVE_RISK_MAX` (3000),
+`PRINT_ACTIVE_SWEET_MIN` (5000), `PRINT_ACTIVE_SWEET_MAX` (20000),
+`PRINT_ACTIVE_REMAH_MIN` (100000).
 
 Setelan slow rug: `SLOWRUG_ENABLED` (1), `SLOWRUG_MIN_SIGNALS` (2),
 `SLOWRUG_ORGANIC_MIN` (40), `SLOWRUG_BOTS_MAX` (35),

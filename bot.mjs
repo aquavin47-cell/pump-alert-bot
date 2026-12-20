@@ -4,7 +4,10 @@
 // fee tetap tinggi) + 🎣 CURVE (pool matang sideways/range-bound,
 // fee tinggi, volatilitas rendah-sedang, panen fee osilasi) +
 // 🔄 BID-ASK FLIP (range 15-40% berosilasi, fee tinggi, volatilitas
-// sedang-tinggi tanpa tren satu arah, panen dua kaki).
+// sedang-tinggi tanpa tren satu arah, panen dua kaki). Semua pesan
+// menampilkan skor 💸 printing informatif (estimasi fee/jam untuk
+// modal acuan PRINT_MODAL_SOL); skor ini TIDAK mengubah kriteria
+// lolos alert mana pun.
 // Semua tipe melewati filter anti-slow-rug
 // (likuiditas dikuras pelan-pelan: bleed harga+likuiditas, holder
 // turun, LP menyusut, riwayat pool di state). Mode --loop untuk PM2
@@ -150,6 +153,15 @@ const CFG = {
   slowrugSampleMin: Number(env.SLOWRUG_SAMPLE_MIN || 5),
   slowrugHistoryHours: Number(env.SLOWRUG_HISTORY_HOURS || 6),
   slowrugHistoryMaxPools: Number(env.SLOWRUG_HISTORY_MAX_POOLS || 300),
+  // 💸 skor printing (informatif di semua pesan, bukan filter lolos)
+  printModalSol: Number(env.PRINT_MODAL_SOL || 1),
+  printSolPriceUsd: Number(env.PRINT_SOL_PRICE_USD || 0), // fallback bila data pool tanpa harga SOL
+  printKuatPctHour: Number(env.PRINT_KUAT_PCT_HOUR || 0.3), // %/jam modal
+  printSedangPctHour: Number(env.PRINT_SEDANG_PCT_HOUR || 0.1),
+  printActiveRiskMax: Number(env.PRINT_ACTIVE_RISK_MAX || 3_000),
+  printActiveSweetMin: Number(env.PRINT_ACTIVE_SWEET_MIN || 5_000),
+  printActiveSweetMax: Number(env.PRINT_ACTIVE_SWEET_MAX || 20_000),
+  printActiveRemahMin: Number(env.PRINT_ACTIVE_REMAH_MIN || 100_000),
 };
 
 // Pair SOL saja (perintah Mulyo): satu sisi wrapped SOL, sisi lain
@@ -339,6 +351,10 @@ function meteoraPool(p) {
     freezeAuthority: p.token_x?.has_freeze_authority === true,
     pairX: { mint: p.token_x?.address || null, symbol: p.token_x?.symbol || null, tags: p.token_x?.tags || [] },
     pairY: { mint: p.token_y?.address || null, symbol: p.token_y?.symbol || null, tags: p.token_y?.tags || [] },
+    // Harga SOL USD dari sisi SOL pool (token_x/token_y.price Meteora,
+    // terprobe live 20 Des 2026) untuk estimasi modal skor printing.
+    solPriceUsd: p.token_x?.address === SOL_MINT ? num(p.token_x?.price)
+      : p.token_y?.address === SOL_MINT ? num(p.token_y?.price) : null,
   };
 }
 async function fetchMeteoraDlmm(kind, nowMs, timeframe = "5m") {
@@ -786,6 +802,74 @@ function updateHistory(state, pools, nowMs) {
   }
 }
 
+// ------------------------------------------------------- 💸 printing
+// Skor printing informatif untuk SEMUA tipe alert: yang printing =
+// fee/activeTVL tinggi + active TVL cukup kecil supaya porsi modal
+// berarti (manis $5-20rb untuk 1 SOL; di atas $100rb porsi remah;
+// di bawah $3rb risiko rug/slippage) + volume deras (sudah tercermin
+// di fee/activeTVL). Estimasi: feeRate/jam dari fee/activeTVL
+// timeframe tipe alert (curve/flip %/30m x2, lainnya %/5m x12),
+// porsi = modalUSD/(activeTVL+modalUSD), fee/jam modal =
+// modalUSD x feeRate/jam x activeTVL/(activeTVL+modalUSD) — asumsi
+// modal aktif penuh di bin yang dilewati harga. Harga SOL dari data
+// pool Meteora, fallback env PRINT_SOL_PRICE_USD. Skor ini TIDAK
+// mengubah kriteria lolos alert; estimasi kasar sebelum IL dan fee
+// bisa berhenti kapan saja.
+export function printingScore(c, type) {
+  const pool = type === "new" ? c : (c.dlmm || c);
+  if (!pool) return null;
+  let feePct = pool.feeActiveTvlPct, feeMins = 5;
+  if ((type === "curve" || type === "flip") &&
+      pool.tf30?.feeActiveTvlPct !== null && pool.tf30?.feeActiveTvlPct !== undefined) {
+    feePct = pool.tf30.feeActiveTvlPct; feeMins = 30;
+  }
+  const activeTvl = pool.activeTvl ?? pool.liq;
+  if (feePct === null || feePct === undefined || feePct < 0 ||
+      activeTvl === null || activeTvl === undefined || activeTvl <= 0 ||
+      !(CFG.printModalSol > 0)) return null;
+  const solPriceUsd = pool.solPriceUsd > 0 ? pool.solPriceUsd
+    : CFG.printSolPriceUsd > 0 ? CFG.printSolPriceUsd : null;
+  const solPriceSource = pool.solPriceUsd > 0 ? "data Meteora"
+    : CFG.printSolPriceUsd > 0 ? "env PRINT_SOL_PRICE_USD" : null;
+  const modalUsd = solPriceUsd ? CFG.printModalSol * solPriceUsd : null;
+  const feeRateHourPct = feePct * (60 / feeMins);
+  const pctPerHour = modalUsd
+    ? feeRateHourPct * activeTvl / (activeTvl + modalUsd) : feeRateHourPct;
+  const label = pctPerHour >= CFG.printKuatPctHour ? "KUAT"
+    : pctPerHour >= CFG.printSedangPctHour ? "SEDANG" : "TIPIS";
+  const activeNote = activeTvl < CFG.printActiveRiskMax
+    ? "active TVL kecil, risiko rug/slippage"
+    : activeTvl > CFG.printActiveRemahMin ? "active TVL besar, porsi modal remah"
+    : activeTvl >= CFG.printActiveSweetMin && activeTvl <= CFG.printActiveSweetMax
+      ? "active TVL manis untuk modal ini" : null;
+  return {
+    label, feePct, feeMins, feeRateHourPct, pctPerHour, activeTvl,
+    modalSol: CFG.printModalSol, solPriceUsd, solPriceSource, modalUsd,
+    sharePct: modalUsd ? modalUsd / (activeTvl + modalUsd) * 100 : null,
+    feeUsdPerHour: modalUsd ? modalUsd * pctPerHour / 100 : null,
+    activeNote,
+  };
+}
+const fmtUsdSmall = (v) => v >= 100 ? "$" + v.toFixed(0)
+  : v >= 1 ? "$" + v.toFixed(2) : "$" + v.toFixed(3);
+export function printingLine(c, type) {
+  const p = printingScore(c, type);
+  if (!p) return "💸 Printing: data fee/active TVL tidak cukup untuk estimasi fee/jam.";
+  const modal = "modal " + p.modalSol + " SOL" +
+    (p.modalUsd ? " (" + fmtUsdSmall(p.modalUsd) + ", harga SOL " +
+      fmtUsdSmall(p.solPriceUsd) + " dari " + p.solPriceSource + ")"
+      : " (harga SOL tidak tersedia)");
+  const est = p.feeUsdPerHour !== null
+    ? "est. fee ~" + fmtUsdSmall(p.feeUsdPerHour) + "/jam (" +
+      p.pctPerHour.toFixed(2) + "%/jam)"
+    : "est. fee ~" + p.pctPerHour.toFixed(2) + "%/jam";
+  return "💸 Printing " + p.label + " — " + est + " untuk " + modal +
+    (p.sharePct !== null ? ", porsi aktif " + p.sharePct.toFixed(2) + "%" : "") +
+    " dari active TVL " + fmtUsd(p.activeTvl) +
+    (p.activeNote ? " (" + p.activeNote + ")" : "") +
+    ". Estimasi kasar sebelum IL, asumsi modal aktif penuh di bin yang dilewati harga; fee bisa berhenti kapan saja.";
+}
+
 // ----------------------------------------------------------------- pesan
 function links(c) {
   const dex = c.pool
@@ -793,7 +877,7 @@ function links(c) {
     : "https://dexscreener.com/solana/" + c.token;
   return "DexScreener: " + dex + "\nGMGN: https://gmgn.ai/sol/token/" + c.token;
 }
-function commonLines(c, nowMs) {
+function commonLines(c, nowMs, type) {
   const buyRatio = c.buys !== null && c.sells !== null && c.buys + c.sells > 0
     ? Math.round((c.buys / (c.buys + c.sells)) * 100) + "%" : null;
   return [
@@ -809,20 +893,21 @@ function commonLines(c, nowMs) {
       " · bin_step " + (c.dlmm.binStep ?? "?") +
       " · TVL " + fmtUsd(c.dlmm.liq) + " (aktif " + fmtUsd(c.dlmm.activeTvl) + ")",
       "Pool: " + c.dlmm.pool] : []),
+    printingLine(c, type),
     "Token: " + c.token,
     links(c),
   ].join("\n");
 }
 const pumpMessage = (c, nowMs) =>
-  "🚀 PUMP 5M DLMM — " + c.symbol + "\n" + commonLines(c, nowMs);
+  "🚀 PUMP 5M DLMM — " + c.symbol + "\n" + commonLines(c, nowMs, "pump");
 const newPoolMessage = (c, nowMs) =>
-  "🆕 NEW POOL DLMM — " + c.symbol + "\n" + commonLines(c, nowMs);
+  "🆕 NEW POOL DLMM — " + c.symbol + "\n" + commonLines(c, nowMs, "new");
 const reversalMessage = (c, nowMs) =>
   "♻️ REVERSAL/PULLBACK DLMM — " + c.symbol + "\n" +
   "Turun " + (c.dropFromHighPct?.toFixed(1) ?? "?") + "% dari high 24j (proxy max_price pool)" +
   " · buy ratio 5m " + (c.buyRatio5m?.toFixed(1) ?? "?") + "%" +
   " · fee/activeTVL " + (c.dlmm?.feeActiveTvlPct?.toFixed(4) ?? "?") + "%/5m\n" +
-  commonLines(c, nowMs) +
+  commonLines(c, nowMs, "reversal") +
   "\nTanda probabilitas pullback sehat, bukan kepastian reversal.";
 const curveMessage = (c, nowMs) => {
   const t30 = c.dlmm?.tf30, t24 = c.dlmm?.tf24;
@@ -840,7 +925,7 @@ const curveMessage = (c, nowMs) => {
     " · volume/TVL 30m " + (t30?.volumeTvlRatioPct?.toFixed(2) ?? "?") + "%\n" +
     "Saran curve simetris ±" + half.toFixed(0) + "% dari harga sekarang" +
     (bins ? " (±" + bins + " bin tiap sisi, bin_step " + binStep + ")" : "") + "\n" +
-    commonLines(c, nowMs) +
+    commonLines(c, nowMs, "curve") +
     "\nCurve panen fee osilasi di tengah range; tren kuat keluar range = IL. Bukan jaminan fee > IL.";
 };
 
@@ -868,7 +953,7 @@ const flipMessage = (c, nowMs) => {
     ", setelah pantul flip ask token di atas harga sampai +" + (upPct?.toFixed(0) ?? "?") + "%" +
     (bins(upPct) ? " (~" + bins(upPct) + " bin)" : "") +
     (binStep ? ", bin_step " + binStep : "") + "\n" +
-    commonLines(c, nowMs) +
+    commonLines(c, nowMs, "flip") +
     "\nTiap flip bayar biaya transaksi; tren satu arah atau lantai range jebol = nyangkut token. Bukan jaminan fee > biaya flip + IL.";
 };
 
@@ -1415,6 +1500,33 @@ else if (cmd === "--test" || cmd === "test") {
   const histOk = [[nowT - 3600000, 100000, 10, 2000], [nowT - 1800000, 105000, 10.5, 2050],
     [nowT, 110000, 11, 2100]];
   eq("slowrug riwayat sehat lolos", slowrugReject(healthy, histOk, nowT), null);
+  // 💸 printing: hitungan fee/jam, label, catatan active TVL.
+  const r3 = (v) => Math.round(v * 1000) / 1000;
+  const printKuat = printingScore({ dlmm: { activeTvl: 5000, solPriceUsd: 100,
+    tf30: { feeActiveTvlPct: 0.3 } } }, "curve");
+  eq("printing kuat label", printKuat.label, "KUAT");
+  eq("printing kuat %/jam", r3(printKuat.pctPerHour), 0.588);
+  eq("printing kuat fee $/jam", r3(printKuat.feeUsdPerHour), 0.588);
+  eq("printing kuat porsi %", r3(printKuat.sharePct), 1.961);
+  eq("printing kuat active manis", printKuat.activeNote.includes("manis"), true);
+  const printSedang = printingScore({ dlmm: { activeTvl: 10000, solPriceUsd: 100,
+    feeActiveTvlPct: 0.025 } }, "pump");
+  eq("printing pump 5m ke jam label", printSedang.label, "SEDANG");
+  eq("printing pump %/jam", r3(printSedang.pctPerHour), 0.297);
+  const printTipis = printingScore({ dlmm: { activeTvl: 50000, solPriceUsd: 100,
+    feeActiveTvlPct: 0.001 } }, "reversal");
+  eq("printing tipis label", printTipis.label, "TIPIS");
+  const printRemah = printingScore({ dlmm: { activeTvl: 150000, solPriceUsd: 100,
+    tf30: { feeActiveTvlPct: 0.2 } } }, "flip");
+  eq("printing active besar remah", printRemah.activeNote.includes("remah"), true);
+  const printKecil = printingScore({ activeTvl: 2000, solPriceUsd: 100,
+    feeActiveTvlPct: 0.05 }, "new");
+  eq("printing new pool sendiri + risiko", printKecil.activeNote.includes("risiko rug"), true);
+  eq("printing tanpa data null", printingScore({ dlmm: { activeTvl: 5000 } }, "pump"), null);
+  const printLine = printingLine({ dlmm: { activeTvl: 5000, solPriceUsd: 100,
+    tf30: { feeActiveTvlPct: 0.3 } } }, "curve");
+  eq("printing baris pesan", printLine.startsWith("💸 Printing KUAT") &&
+    printLine.includes("sebelum IL") && printLine.includes("data Meteora"), true);
   console.log("self-test: " + pass + " lolos, " + fail + " gagal");
   if (fail) process.exit(1);
 } else {
