@@ -1,6 +1,6 @@
 # Bot alert DLMM Solana → Telegram
 
-Khusus Meteora DLMM, alert ke bot Telegram @cekmarket001_bot, tiga
+Khusus Meteora DLMM, alert ke bot Telegram @cekmarket001_bot, empat
 jenis berlabel jelas:
 
 - **🆕 NEW POOL DLMM** — pool DLMM baru umur ≤60 menit, likuiditas
@@ -30,6 +30,28 @@ jenis berlabel jelas:
   probabilitas pullback sehat, **bukan kepastian reversal** — token
   yang turun 30–60% bisa lanjut turun; yang dicari kombinasi volume
   jual melemah + buyer kembali + holder/LP stabil.
+
+- **🎣 CURVE DLMM** — untuk strategi curve (likuiditas menumpuk di
+  tengah range, panen fee osilasi): pool matang umur ≥24 jam, harga
+  sideways (30m |Δ| ≤5%, 1j ≤8%, 6j ≤15%, 24j ≤20% — tren kuat dan
+  token baru pump ditolak), volatilitas 30m band 0,1–2,5 dan 24j
+  ≤4, harga di tengah range 24j (posisi 20–80% antara `min_price`
+  dan `max_price` timeframe 24j, lebar range ≤80%),
+  **fee/activeTVL ≥0,15%/30m** (timeframe 30m Meteora, setara
+  rata-rata 0,025%/5m), likuiditas ≥$10rb, active TVL ≥$5rb,
+  volume/TVL 30m ≥0,5%, tx 30m ≥20, wash ditolak, holders ≥500,
+  mcap ≥$100rb, holder/LP 24j tidak menyusut tajam, top holder ≤50%,
+  dev ≤5%, bots ≤35%, organic ≥40, buy ratio 5m 35–65% bila ada
+  (tanpa bias arah kuat), authority aktif ditolak, pair SOL-only dan
+  DLMM-only tetap. Kandidat dinilai per pool dari daftar trending
+  30m (pool sideways matang sering tidak masuk trending 5m), satu
+  alert per token (pool fee30 tertinggi), ditekan bila token sama
+  sudah alert tipe lain di scan yang sama. Cooldown terpisah 120
+  menit, maks 2/scan. Pesan menampilkan fee/30m, volatilitas, posisi
+  harga dalam range 24j, dan saran range curve simetris ±5–25%
+  (setengah lebar range 24j, dibatasi) + perkiraan bin tiap sisi.
+  Curve bukan jaminan fee > impermanent loss: tren kuat keluar
+  range tetap merugikan.
 
 Semua tipe alert juga melewati **filter anti-slow-rug** (lihat bawah).
 
@@ -140,7 +162,7 @@ Slow rug = likuiditas dikuras pelan-pelan, bukan sekali cabut: harga
 bleed tanpa pantulan, dev/top distribusi sedikit-sedikit, holder
 turun perlahan, volume terlihat hidup (wash) tapi harga tidak pulih,
 LP removal kecil berulang, buy ratio lemah berkepanjangan. Filter ini
-berlaku untuk **semua** tipe alert (new pool, pump, ♻️ reversal),
+berlaku untuk **semua** tipe alert (new pool, pump, ♻️ reversal, 🎣 curve),
 penolakan tercatat dengan awalan `slowrug:` di log scan.
 
 Cara deteksi dari data yang tersedia:
@@ -178,6 +200,25 @@ Setelan reversal: `REVERSAL_DROP_MIN_PCT` (30), `REVERSAL_DROP_MAX_PCT`
 `REVERSAL_HOLDERS_CHANGE_MIN_PCT` (-5),
 `REVERSAL_UNIQUE_LPS_CHANGE_MIN_PCT` (-20), `REVERSAL_COOLDOWN_MIN`
 (60), `REVERSAL_MAX_PER_SCAN` (2).
+
+Setelan curve: `CURVE_MIN_POOL_AGE_HOURS` (24), `CURVE_MIN_LIQ`
+(10000), `CURVE_MIN_ACTIVE_TVL` (5000), `CURVE_FEE30_MIN_PCT` (0.15,
+fee/activeTVL %/30m), `CURVE_PRICE30M_MAX_ABS_PCT` (5),
+`CURVE_PRICE1H_MAX_ABS_PCT` (8), `CURVE_PRICE6H_MAX_ABS_PCT` (15),
+`CURVE_PRICE24H_MAX_ABS_PCT` (20), `CURVE_VOLA30_MIN` (0.1),
+`CURVE_VOLA30_MAX` (2.5), `CURVE_VOLA24_MAX` (4),
+`CURVE_RANGE_POS_MIN` (20), `CURVE_RANGE_POS_MAX` (80),
+`CURVE_RANGE_WIDTH24_MAX_PCT` (80), `CURVE_VOL_TVL30_MIN_PCT` (0.5),
+`CURVE_MIN_TX30M` (20), `CURVE_MIN_HOLDERS` (500),
+`CURVE_MIN_MCAP` (100000), `CURVE_TOP10_MAX` (50), `CURVE_DEV_MAX`
+(5), `CURVE_BOTS_MAX` (35), `CURVE_ORGANIC_MIN` (40),
+`CURVE_BUY_RATIO_MIN` (35), `CURVE_BUY_RATIO_MAX` (65),
+`CURVE_COOLDOWN_MIN` (120), `CURVE_MAX_PER_SCAN` (2). Data curve dari
+Meteora Pool Discovery timeframe 30m (fee/volatilitas/harga 30m,
+page_size 200) + 24j (`min_price`/`max_price`/volatilitas 24j,
+page_size 500 — total pool DLMM volume 24j ≥$1rb hanya ±515 saat
+terprobe 20 Des 2026, jadi data range hampir tidak bolong) + Jupiter
+stats 1j/6j saat enrich.
 
 Setelan slow rug: `SLOWRUG_ENABLED` (1), `SLOWRUG_MIN_SIGNALS` (2),
 `SLOWRUG_ORGANIC_MIN` (40), `SLOWRUG_BOTS_MAX` (35),
