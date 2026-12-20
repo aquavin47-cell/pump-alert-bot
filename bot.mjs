@@ -162,6 +162,10 @@ const CFG = {
   printActiveSweetMin: Number(env.PRINT_ACTIVE_SWEET_MIN || 5_000),
   printActiveSweetMax: Number(env.PRINT_ACTIVE_SWEET_MAX || 20_000),
   printActiveRemahMin: Number(env.PRINT_ACTIVE_REMAH_MIN || 100_000),
+  // 📐 saran range fleksibel (informatif, sama dengan bot paper;
+  // pengali/batas per tipe di FLEX_RANGE_DEFAULTS, plafon bin di sini)
+  rangeMaxBins: Number(env.RANGE_MAX_BINS || 69),
+  rangeVolaMultScale: Number(env.RANGE_VOLA_MULT_SCALE || 1),
 };
 
 // Pair SOL saja (perintah Mulyo): satu sisi wrapped SOL, sisi lain
@@ -870,6 +874,73 @@ export function printingLine(c, type) {
     ". Estimasi kasar sebelum IL, asumsi modal aktif penuh di bin yang dilewati harga; fee bisa berhenti kapan saja.";
 }
 
+
+// ------------------------------------------------------- range fleksibel
+// Lebar range TIDAK paten: dihitung per pool dari volatilitas 30m
+// (fallback volatilitas pool timeframe 5m, lalu 24j) x pengali per
+// tipe, dibatasi min/max persen, lalu dibatasi plafon jumlah bin
+// memakai bin_step pool (maks 69 bin, sama seperti gate Meridian).
+// Arah tetap sesuai strategi: bid di bawah harga, curve simetris,
+// flip bid lalu ask selebar yang sama. Volatilitas tidak tersedia =
+// lebar default lama per tipe, dinyatakan di hasil.
+const FLEX_RANGE_DEFAULTS = {
+  new:      { volaMult: 6,  minWidthPct: 12, maxWidthPct: 45, defaultWidthPct: 30 },
+  pump:     { volaMult: 6,  minWidthPct: 12, maxWidthPct: 45, defaultWidthPct: 30 },
+  reversal: { volaMult: 5,  minWidthPct: 10, maxWidthPct: 40, defaultWidthPct: 30 },
+  curve:    { volaMult: 14, minWidthPct: 12, maxWidthPct: 40, defaultWidthPct: 30 },
+  flip:     { volaMult: 6,  minWidthPct: 12, maxWidthPct: 35, defaultWidthPct: 20 },
+};
+export function flexRange(type, c, override = {}) {
+  const d = { ...(FLEX_RANGE_DEFAULTS[type] || FLEX_RANGE_DEFAULTS.pump), ...override };
+  const maxBins = override.maxBins || 69;
+  const vola30 = c?.dlmm?.tf30?.volatility ?? c?.tf30?.volatility ?? null;
+  const volaPool = c?.dlmm?.volatility ?? c?.volatility ?? null;
+  const vola24 = c?.dlmm?.tf24?.volatility ?? c?.tf24?.volatility ?? null;
+  const volatility = vola30 ?? volaPool ?? vola24;
+  const volaSource = vola30 !== null && vola30 !== undefined ? "30m"
+    : volaPool !== null && volaPool !== undefined ? "pool"
+    : vola24 !== null && vola24 !== undefined ? "24j" : null;
+  const binStep = c?.dlmm?.binStep ?? c?.binStep ?? null;
+  let widthPct = volatility !== null && volatility !== undefined && volatility > 0
+    ? Math.min(d.maxWidthPct, Math.max(d.minWidthPct, volatility * d.volaMult))
+    : d.defaultWidthPct;
+  const shapeOf = (w) => type === "curve" ? [-w / 2, w / 2]
+    : type === "reversal" ? [-(w - Math.min(5, w * 0.2)), Math.min(5, w * 0.2)]
+    : [-w, 0]; // new/pump/flip bid di bawah harga
+  let [loPct, hiPct] = shapeOf(widthPct);
+  const binsOf = (lo, hi) => binStep > 0
+    ? Math.log((1 + hi / 100) / (1 + lo / 100)) / Math.log(1 + binStep / 10000)
+    : null;
+  let bins = binsOf(loPct, hiPct);
+  let cappedByBins = false;
+  if (bins !== null && bins > maxBins) {
+    // Kecilkan jarak log dari harga sebanding sampai pas plafon bin.
+    const scale = maxBins / bins;
+    loPct = (Math.exp(Math.log(1 + loPct / 100) * scale) - 1) * 100;
+    hiPct = (Math.exp(Math.log(1 + hiPct / 100) * scale) - 1) * 100;
+    widthPct = hiPct - loPct;
+    bins = binsOf(loPct, hiPct);
+    cappedByBins = true;
+  }
+  const r2 = (v) => Math.round(v * 100) / 100;
+  return { loPct: r2(loPct), hiPct: r2(hiPct), widthPct: r2(widthPct),
+    volatility: volatility ?? null, volaSource, binStep: binStep ?? null,
+    bins: bins === null ? null : Math.round(bins), maxBins, cappedByBins,
+    volaMult: d.volaMult };
+}
+export function flexRangeLine(type, c, override = {}) {
+  const r = flexRange(type, c, override);
+  const arah = type === "curve" ? "curve simetris"
+    : type === "flip" ? "bid di bawah, flip ask selebar sama di atas"
+    : "bid_ask di bawah harga";
+  return "📐 Range fleksibel " + r.loPct + "%.." + (r.hiPct >= 0 ? "+" : "") + r.hiPct +
+    "% (" + arah + ", lebar " + r.widthPct + "%) dari volatilitas " +
+    (r.volatility !== null ? r.volatility.toFixed(2) + " (" + r.volaSource + ") x" + r.volaMult
+      : "tidak tersedia, lebar default") +
+    (r.bins !== null ? " · ~" + r.bins + " bin, bin_step " + r.binStep +
+      (r.cappedByBins ? " (kena plafon " + r.maxBins + " bin)" : "") : "");
+}
+
 // ----------------------------------------------------------------- pesan
 function links(c) {
   const dex = c.pool
@@ -893,6 +964,8 @@ function commonLines(c, nowMs, type) {
       " · bin_step " + (c.dlmm.binStep ?? "?") +
       " · TVL " + fmtUsd(c.dlmm.liq) + " (aktif " + fmtUsd(c.dlmm.activeTvl) + ")",
       "Pool: " + c.dlmm.pool] : []),
+    flexRangeLine(type, c, { maxBins: CFG.rangeMaxBins,
+      volaMult: (FLEX_RANGE_DEFAULTS[type]?.volaMult || 6) * CFG.rangeVolaMultScale }),
     printingLine(c, type),
     "Token: " + c.token,
     links(c),
@@ -911,11 +984,6 @@ const reversalMessage = (c, nowMs) =>
   "\nTanda probabilitas pullback sehat, bukan kepastian reversal.";
 const curveMessage = (c, nowMs) => {
   const t30 = c.dlmm?.tf30, t24 = c.dlmm?.tf24;
-  // Saran range simetris: setengah lebar range 24j, dibatasi 5-25%.
-  const half = Math.min(25, Math.max(5, (c.curveRangeWidthPct ?? 20) / 2));
-  const binStep = c.dlmm?.binStep;
-  const bins = binStep
-    ? Math.round(Math.log(1 + half / 100) / Math.log(1 + binStep / 10000)) : null;
   return "🎣 CURVE DLMM — " + c.symbol + "\n" +
     "Sideways matang: fee/activeTVL " + (t30?.feeActiveTvlPct?.toFixed(4) ?? "?") + "%/30m" +
     " · volatilitas 30m " + (t30?.volatility?.toFixed(2) ?? "?") +
@@ -923,21 +991,12 @@ const curveMessage = (c, nowMs) => {
     "Posisi harga " + (c.curveRangePosPct?.toFixed(0) ?? "?") + "% range 24j" +
     " (lebar range " + (c.curveRangeWidthPct?.toFixed(0) ?? "?") + "%)" +
     " · volume/TVL 30m " + (t30?.volumeTvlRatioPct?.toFixed(2) ?? "?") + "%\n" +
-    "Saran curve simetris ±" + half.toFixed(0) + "% dari harga sekarang" +
-    (bins ? " (±" + bins + " bin tiap sisi, bin_step " + binStep + ")" : "") + "\n" +
     commonLines(c, nowMs, "curve") +
     "\nCurve panen fee osilasi di tengah range; tren kuat keluar range = IL. Bukan jaminan fee > IL.";
 };
 
 const flipMessage = (c, nowMs) => {
   const t30 = c.dlmm?.tf30, t24 = c.dlmm?.tf24;
-  // Jarak harga sekarang ke lantai/atap range 24j (proxy support/
-  // resistance): bid di kaki bawah, ask setelah pantul ke kaki atas.
-  const downPct = t24?.poolPrice > 0 ? (1 - t24.minPrice / t24.poolPrice) * 100 : null;
-  const upPct = t24?.poolPrice > 0 ? (t24.maxPrice / t24.poolPrice - 1) * 100 : null;
-  const binStep = c.dlmm?.binStep;
-  const bins = (pct) => binStep && pct > 0
-    ? Math.round(Math.log(1 + pct / 100) / Math.log(1 + binStep / 10000)) : null;
   return "🔄 BID-ASK FLIP DLMM — " + c.symbol + "\n" +
     "Range 24j lebar " + (c.flipRangeWidthPct?.toFixed(0) ?? "?") + "%" +
     " · harga di " + (c.flipRangePosPct?.toFixed(0) ?? "?") + "% range" +
@@ -948,11 +1007,6 @@ const flipMessage = (c, nowMs) => {
     (c.flipBounces !== null && c.flipBounces !== undefined
       ? " · riwayat " + c.flipBounces + "x ganti arah"
       : " · riwayat osilasi belum cukup, proxy range saja") + "\n" +
-    "Saran flip: bid_ask SOL di bawah harga sampai -" + (downPct?.toFixed(0) ?? "?") + "%" +
-    (bins(downPct) ? " (~" + bins(downPct) + " bin)" : "") +
-    ", setelah pantul flip ask token di atas harga sampai +" + (upPct?.toFixed(0) ?? "?") + "%" +
-    (bins(upPct) ? " (~" + bins(upPct) + " bin)" : "") +
-    (binStep ? ", bin_step " + binStep : "") + "\n" +
     commonLines(c, nowMs, "flip") +
     "\nTiap flip bayar biaya transaksi; tren satu arah atau lantai range jebol = nyangkut token. Bukan jaminan fee > biaya flip + IL.";
 };
@@ -1527,6 +1581,20 @@ else if (cmd === "--test" || cmd === "test") {
     tf30: { feeActiveTvlPct: 0.3 } } }, "curve");
   eq("printing baris pesan", printLine.startsWith("💸 Printing KUAT") &&
     printLine.includes("sebelum IL") && printLine.includes("data Meteora"), true);
+  // 📐 range fleksibel sama dengan bot paper.
+  const flexCand = (vola, binStep) => ({ dlmm: { binStep,
+    tf30: { volatility: vola } } });
+  eq("flex vola rendah sempit",
+    flexRange("pump", flexCand(1, 20)).widthPct <
+    flexRange("pump", flexCand(5, 20)).widthPct, true);
+  const flexHigh = flexRange("pump", flexCand(20, 10));
+  eq("flex vola tinggi plafon bin", flexHigh.cappedByBins &&
+    flexHigh.bins <= 69, true);
+  eq("flex bin_step besar bin sedikit",
+    flexRange("pump", flexCand(5, 100)).bins <
+    flexRange("pump", flexCand(5, 20)).bins, true);
+  eq("flex baris pesan", flexRangeLine("curve", flexCand(1, 20))
+    .startsWith("📐 Range fleksibel"), true);
   console.log("self-test: " + pass + " lolos, " + fail + " gagal");
   if (fail) process.exit(1);
 } else {

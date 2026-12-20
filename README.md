@@ -48,8 +48,7 @@ jenis berlabel jelas:
   alert per token (pool fee30 tertinggi), ditekan bila token sama
   sudah alert tipe lain di scan yang sama. Cooldown terpisah 120
   menit, maks 2/scan. Pesan menampilkan fee/30m, volatilitas, posisi
-  harga dalam range 24j, dan saran range curve simetris ±5–25%
-  (setengah lebar range 24j, dibatasi) + perkiraan bin tiap sisi.
+  harga dalam range 24j, dan saran 📐 range fleksibel (lihat bawah).
   Curve bukan jaminan fee > impermanent loss: tren kuat keluar
   range tetap merugikan.
 
@@ -78,14 +77,21 @@ jenis berlabel jelas:
   satu alert per token (pool fee30 tertinggi), ditekan bila token
   sama sudah alert tipe lain di scan yang sama. Cooldown terpisah
   120 menit, maks 2/scan. Pesan menampilkan lebar range, posisi
-  harga dalam range, fee/30m, volatilitas, dan saran bid sampai
-  lantai range / ask sampai atap range + perkiraan bin. Bukan
+  harga dalam range, fee/30m, volatilitas, dan saran 📐 range
+  fleksibel bid di bawah / ask selebar sama di atas. Bukan
   jaminan fee > biaya flip + IL: tren satu arah atau lantai range
   jebol tetap membuat posisi nyangkut token, dan varian flip yang
   pernah diuji untuk Meridian belum terbukti edge-nya setelah biaya.
 
 Semua tipe alert juga melewati **filter anti-slow-rug** (lihat bawah),
-dan semua pesan menampilkan **skor 💸 printing** (lihat bawah).
+dan semua pesan menampilkan **skor 💸 printing** (lihat bawah) serta
+**📐 saran range fleksibel** yang sama dengan bot paper: lebar range
+dari volatilitas 30m pool × pengali per tipe (new/pump ×6, reversal
+×5, curve ×14, flip ×6), dibatasi min/max persen per tipe dan plafon
+`RANGE_MAX_BINS` (default 69 bin) memakai `bin_step` pool; arah per
+strategi (bid di bawah, curve simetris, flip dua tahap). Saran ini
+informatif dan **tidak mengubah kriteria lolos alert**. Skala pengali
+bisa diubah via `RANGE_VOLA_MULT_SCALE`.
 
 Ambang di atas sudah dilonggarkan atas perintah Mulyo (dari volume
 $100rb, likuiditas new pool $10rb, umur 30 menit, cooldown 30 menit).
