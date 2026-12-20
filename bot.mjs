@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 🌿 Bot alert TRENCHES Solana -> Telegram.
+// 🌿 Bot alert TRENCHES + 🆕 NEW POOL DLMM Solana -> Telegram.
 //
 // Kriteria Mulyo (21 Des 2026): token trenches, terutama Meteora
 // DBC dan pool baru, pair token/SOL saja. Dinilai "relatif sehat"
@@ -107,6 +107,19 @@ const CFG = {
   vertical5mCautionPct: numEnv("VERTICAL_5M_CAUTION_PCT", 50),
   scoreMin: numEnv("SCORE_MIN", 55),
   scoreHealthyMin: numEnv("SCORE_HEALTHY_MIN", 70),
+  // 🆕 NEW POOL DLMM (tipe kedua, 21 Des 2026)
+  newPoolAgeMaxMin: numEnv("NEWPOOL_AGE_MAX_MINUTES", 60),
+  newPoolLiqMinUsd: numEnv("NEWPOOL_LIQ_MIN_USD", 5_000),
+  newPoolTx5mMin: numEnv("NEWPOOL_TX5M_MIN", 5),
+  newPoolVol5mMinUsd: numEnv("NEWPOOL_VOL5M_MIN_USD", 500),
+  newPoolMcapMinUsd: numEnv("NEWPOOL_MCAP_MIN_USD", 20_000),
+  newPoolTopHoldersMaxPct: numEnv("NEWPOOL_TOP_HOLDERS_MAX_PCT", 50),
+  newPoolBotsMaxPct: numEnv("NEWPOOL_BOTS_MAX_PCT", 35),
+  newPoolCooldownMs: numEnv("NEWPOOL_COOLDOWN_MIN", 60) * 60_000,
+  newPoolMaxPerScan: Math.floor(numEnv("NEWPOOL_MAX_PER_SCAN", 2)),
+  newPoolEnrichMax: Math.floor(numEnv("NEWPOOL_ENRICH_MAX", 12)),
+  newPoolScoreMin: numEnv("NEWPOOL_SCORE_MIN", 50),
+  newPoolScoreStrongMin: numEnv("NEWPOOL_SCORE_STRONG_MIN", 70),
 };
 
 const SOL_MINT = "So11111111111111111111111111111111111111112";
@@ -153,15 +166,19 @@ async function fetchJson(url, opts = {}, timeoutMs = 20000) {
 
 // ------------------------------------------------------------------ state
 function loadState() {
-  const fresh = { version: 1, alerted: {}, ticks: 0 };
+  const fresh = { version: 1, alerted: {}, alertedNewPool: {}, ticks: 0 };
   try {
     const s = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
     if (!s || typeof s !== "object" || Array.isArray(s)) return fresh;
-    const alerted = {};
-    if (s.alerted && typeof s.alerted === "object" && !Array.isArray(s.alerted))
-      for (const [k, v] of Object.entries(s.alerted))
-        if (Number.isFinite(v)) alerted[k] = v;
-    return { version: 1, alerted,
+    const pick = (obj) => {
+      const out = {};
+      if (obj && typeof obj === "object" && !Array.isArray(obj))
+        for (const [k, v] of Object.entries(obj))
+          if (Number.isFinite(v)) out[k] = v;
+      return out;
+    };
+    return { version: 1, alerted: pick(s.alerted),
+      alertedNewPool: pick(s.alertedNewPool),
       ticks: Number.isFinite(s.ticks) ? s.ticks : 0 };
   } catch { /* state baru */ }
   return fresh;
@@ -208,6 +225,8 @@ const releaseLock = (token) => {
 };
 export const inCooldown = (state, c, nowMs) =>
   nowMs - (state.alerted[c.token] || 0) < CFG.cooldownMs;
+export const inCooldownNewPool = (state, c, nowMs) =>
+  nowMs - ((state.alertedNewPool || {})[c.pool] || 0) < CFG.newPoolCooldownMs;
 
 // ------------------------------------------------------------- kandidat
 // Bentuk kandidat ternormalisasi dari semua sumber discovery.
@@ -225,6 +244,11 @@ export function blankCandidate(token) {
     launchpad: null, bondingCurvePct: null, graduatedPool: null,
     bundlerHoldPct: null, bundlerCount: null,
     sniperPct: null, sniperCount: null, insiderPct: null,
+    // Pool DLMM (tipe 🆕 new pool)
+    poolType: null, binStep: null, activeTvl: null,
+    vol30m: null, tx30m: null, fee30mUsd: null,
+    feeActiveTvl30mPct: null, price30m: null, volatility30m: null,
+    poolCreatedAtMs: null, priceUsd: null,
   };
 }
 const isStableToken = (c) => STABLE_MINTS.has(c.token) ||
@@ -263,20 +287,33 @@ export function meteoraPool(p, timeframe) {
   c.symbol = base?.symbol || null;
   c.name = base?.name || null;
   c.pool = p.pool_address || null;
+  c.poolType = p.pool_type || null;
   c.dex = "meteora-" + String(p.pool_type || "?").replace("_", "-");
   c.sources = ["Meteora"];
-  c.pairSol = quote?.address === SOL_MINT;
+  c.pairSol = quote?.address === SOL_MINT &&
+    base?.address !== SOL_MINT && !STABLE_MINTS.has(base?.address);
   c.liq = num(p.tvl);
+  c.activeTvl = num(p.active_tvl);
+  c.binStep = num(p.dlmm_params?.bin_step);
+  c.priceUsd = num(base?.price);
   c.mcap = num(base?.market_cap) || num(base?.fdv);
   const vol = num(p.volume), tx = num(p.swap_count);
   if (timeframe === "5m") { c.vol5m = vol; c.tx5m = tx; }
+  if (timeframe === "30m") {
+    c.vol30m = vol; c.tx30m = tx;
+    c.fee30mUsd = num(p.fee);
+    c.feeActiveTvl30mPct = num(p.fee_active_tvl_ratio);
+    c.volatility30m = num(p.volatility);
+  }
   if (timeframe === "1h") { c.vol1h = vol; }
   const chg = num(p.pool_price_change_pct);
   const adjChg = swapped && chg !== null && chg > -100
     ? (1 / (1 + chg / 100) - 1) * 100 : chg;
   if (timeframe === "5m") c.price5m = adjChg;
+  if (timeframe === "30m") c.price30m = adjChg;
   if (timeframe === "1h") c.price1h = adjChg;
   c.createdAtMs = num(p.pool_created_at);
+  c.poolCreatedAtMs = c.createdAtMs;
   c.holders = num(base?.holders);
   c.topHoldersPct = num(base?.top_holders_pct);
   if (c.topHoldersPct !== null) c.topHoldersSource = "Meteora top_holders_pct";
@@ -302,6 +339,41 @@ async function fetchMeteora(poolType, category, timeframe, fetcher) {
     .filter((p) => p && typeof p === "object")
     .map((p) => meteoraPool(p, timeframe))
     .filter((c) => c.token && MINT_RE.test(c.token) && !c.blacklisted);
+}
+// Pool DLMM benar-benar baru: category=new tanpa filter umur
+// mengembalikan 200 pool campuran umur; filter pool_created_at
+// membatasi ke jendela umur new pool. Terprobe live 21 Des 2026.
+async function fetchMeteoraNewDlmm(timeframe, fetcher) {
+  const since = Date.now() - CFG.newPoolAgeMaxMin * 60000;
+  const filters = "pool_type=dlmm&&pool_created_at>=" + since;
+  const url = "https://pool-discovery-api.datapi.meteora.ag/pools?page_size=200" +
+    "&timeframe=" + timeframe + "&category=new" +
+    "&filter_by=" + encodeURIComponent(filters);
+  const data = await fetcher(url);
+  return (Array.isArray(data?.data) ? data.data : [])
+    .filter((p) => p && typeof p === "object")
+    .map((p) => meteoraPool(p, timeframe))
+    .filter((c) => c.token && MINT_RE.test(c.token) && !c.blacklisted);
+}
+// Data 30m satu pool DLMM per alamat (pool baru sering belum masuk
+// daftar trending 30m). Terprobe live 21 Des 2026.
+export async function fetchMeteoraPool30m(pool, fetcher) {
+  const url = "https://pool-discovery-api.datapi.meteora.ag/pools?page_size=5" +
+    "&timeframe=30m&category=trending&filter_by=" +
+    encodeURIComponent("pool_address=" + pool);
+  const data = await fetcher(url);
+  const p = (Array.isArray(data?.data) ? data.data : [])
+    .find((x) => x?.pool_address === pool);
+  return p ? meteoraPool(p, "30m") : null;
+}
+export function applyMeteora30m(c, src) {
+  if (!src) return c;
+  for (const k of ["vol30m", "tx30m", "fee30mUsd", "feeActiveTvl30mPct",
+      "price30m", "volatility30m", "activeTvl", "binStep"])
+    if (src[k] !== null && src[k] !== undefined) c[k] = src[k];
+  if (src.liq !== null) c.liq = src.liq;
+  if (c.mcap === null) c.mcap = src.mcap;
+  return c;
 }
 
 export function geckoPool(p) {
@@ -476,19 +548,36 @@ export function applyJupiter(c, t) {
   }
   return c;
 }
+async function fetchJupiter(c, fetcher) {
+  try {
+    const data = await fetcher("https://datapi.jup.ag/v1/assets/search?query=" +
+      encodeURIComponent(c.token), {}, 12000);
+    applyJupiter(c,
+      (Array.isArray(data) ? data : [data]).find((x) => x?.id === c.token) || null);
+  } catch { c.jupEnrichFailed = true; }
+  return c;
+}
 async function enrich(c, fetcher) {
   const jobs = [
     fetcher("https://api.dexscreener.com/token-pairs/v1/solana/" +
       encodeURIComponent(c.token), {}, 15000)
       .then((pairs) => applyDexPair(c, dexBestSolPair(pairs, c.token)))
       .catch(() => { c.dexEnrichFailed = true; }),
-    fetcher("https://datapi.jup.ag/v1/assets/search?query=" +
-      encodeURIComponent(c.token), {}, 12000)
-      .then((data) => applyJupiter(c,
-        (Array.isArray(data) ? data : [data]).find((x) => x?.id === c.token) || null))
-      .catch(() => { c.jupEnrichFailed = true; }),
+    fetchJupiter(c, fetcher),
   ];
   await Promise.all(jobs);
+  return c;
+}
+// Enrich new pool: Jupiter (bots/authority/top) + data 30m pool ini
+// per alamat. DexScreener sengaja tidak dipakai supaya likuiditas
+// yang dinilai tetap TVL pool DLMM ini, bukan pair lain.
+async function enrichNewPool(c, fetcher) {
+  await Promise.all([
+    fetchJupiter(c, fetcher),
+    fetchMeteoraPool30m(c.pool, fetcher)
+      .then((src) => applyMeteora30m(c, src))
+      .catch(() => { c.meteora30mFailed = true; }),
+  ]);
   return c;
 }
 
@@ -721,6 +810,137 @@ export function stage1Reject(c, nowMs) {
 const stage1Rank = (c) =>
   (c.vol1h || 0) + (c.vol5m || 0) * 6 + (c.liq || 0) / 10;
 
+// ------------------------------------------------- 🆕 NEW POOL DLMM
+// Tipe kedua: pool DLMM baru <=60 menit pair token/SOL. Kriteria
+// trenches umur >10 menit TIDAK dipakai di sini.
+export function poolAgeMinOf(c, nowMs) {
+  const t = c.poolCreatedAtMs ?? c.createdAtMs;
+  return t ? (nowMs - t) / 60000 : null;
+}
+export function newPoolStage1Reject(c, nowMs) {
+  if (!c.token || !MINT_RE.test(c.token) || !c.pool) return "token/pool tidak valid";
+  if (c.poolType !== "dlmm") return "bukan DLMM";
+  if (c.token === SOL_MINT || isStableToken(c)) return "SOL/stable";
+  if (c.pairSol !== true) return "pair bukan token/SOL";
+  const age = poolAgeMinOf(c, nowMs);
+  if (age === null) return "umur pool tidak diketahui";
+  if (age < 0 || age > CFG.newPoolAgeMaxMin) return "pool tidak baru";
+  if (c.liq !== null && c.liq < CFG.newPoolLiqMinUsd) return "likuiditas pool kecil";
+  if (c.tx5m !== null && c.tx5m < CFG.newPoolTx5mMin) return "tx5m sedikit";
+  if (c.vol5m !== null && c.vol5m < CFG.newPoolVol5mMinUsd) return "volume5m lemah";
+  if (c.mcap !== null && c.mcap < CFG.newPoolMcapMinUsd) return "mcap kecil";
+  return null;
+}
+const newPoolRank = (c) => (c.vol5m || 0) * 6 + (c.liq || 0) / 10 +
+  (c.tx5m || 0) * 20;
+// Skor new pool 0-100: likuiditas 20, volume 20, tx 15, fee 15,
+// mcap 10, keamanan 20.
+export function newPoolScoreOf(c) {
+  const liq = logPts(c.liq, CFG.newPoolLiqMinUsd, 60_000, 20);
+  const vol = logPts(c.vol5m, CFG.newPoolVol5mMinUsd, 20_000, 10) +
+    logPts(c.vol30m, 2_000, 60_000, 10);
+  const tx = logPts(c.tx5m, CFG.newPoolTx5mMin, 150, 15);
+  const fee = c.feeActiveTvl30mPct === null ? 0
+    : Math.max(0, Math.min(1, c.feeActiveTvl30mPct / 0.5)) * 15;
+  const mcap = logPts(c.mcap, CFG.newPoolMcapMinUsd, 500_000, 10);
+  let sec = 0;
+  if (c.mintAuthority === false && c.freezeAuthority === false) sec += 8;
+  if (c.topHoldersPct !== null)
+    sec += Math.max(0, 1 - c.topHoldersPct / CFG.newPoolTopHoldersMaxPct) * 5;
+  if (c.botsPct !== null)
+    sec += Math.max(0, 1 - c.botsPct / CFG.newPoolBotsMaxPct) * 4;
+  if (c.organicScore !== null)
+    sec += Math.max(0, Math.min(1, c.organicScore / 100)) * 3;
+  const parts = {
+    likuiditas: Math.round(liq), volume: Math.round(vol),
+    tx: Math.round(tx), fee: Math.round(fee),
+    mcap: Math.round(mcap), keamanan: Math.round(sec),
+  };
+  const total = Math.max(0, Math.min(100,
+    Object.values(parts).reduce((a, b) => a + b, 0)));
+  return { total, parts };
+}
+// Range bid-ask fleksibel: lebar dari volatilitas 30m x6,
+// plafon 69 bin memakai bin_step pool.
+export function newPoolRange(c) {
+  const vola = c.volatility30m;
+  let widthPct = vola !== null && vola > 0
+    ? Math.max(10, Math.min(60, vola * 6)) : 25;
+  let bins = null;
+  if (c.binStep !== null && c.binStep > 0) {
+    bins = Math.min(69, Math.max(10,
+      Math.ceil(widthPct / (c.binStep / 100))));
+    widthPct = bins * (c.binStep / 100);
+  }
+  return { widthPct, bins, vola };
+}
+export function evaluateNewPool(c, nowMs) {
+  const rejects = [], cautions = [], reasons = [], missing = [];
+  const age = poolAgeMinOf(c, nowMs);
+  if (c.poolType !== "dlmm") rejects.push("bukan pool DLMM");
+  if (c.token === SOL_MINT || isStableToken(c))
+    rejects.push("token SOL/stable");
+  if (c.pairSol !== true) rejects.push("pair bukan token/SOL");
+  if (age === null) { rejects.push("umur pool tidak diketahui"); missing.push("umur pool"); }
+  else if (age < 0 || age > CFG.newPoolAgeMaxMin)
+    rejects.push("umur pool " + fmtAgeMin(age) + " > " +
+      CFG.newPoolAgeMaxMin + " mnt (bukan new pool)");
+  else reasons.push("pool baru umur " + age.toFixed(0) + " mnt");
+
+  if (c.liq === null) { rejects.push("likuiditas pool tidak diketahui"); missing.push("likuiditas pool"); }
+  else if (c.liq < CFG.newPoolLiqMinUsd)
+    rejects.push("likuiditas pool " + fmtUsd(c.liq) + " < " + fmtUsd(CFG.newPoolLiqMinUsd));
+  else reasons.push("likuiditas pool " + fmtUsd(c.liq));
+  if (c.tx5m === null) { rejects.push("tx5m tidak diketahui"); missing.push("tx5m"); }
+  else if (c.tx5m < CFG.newPoolTx5mMin)
+    rejects.push("tx5m " + c.tx5m + " < " + CFG.newPoolTx5mMin);
+  else reasons.push("tx5m " + c.tx5m);
+  if (c.vol5m === null) { rejects.push("volume5m tidak diketahui"); missing.push("volume5m"); }
+  else if (c.vol5m < CFG.newPoolVol5mMinUsd)
+    rejects.push("volume5m " + fmtUsd(c.vol5m) + " < " + fmtUsd(CFG.newPoolVol5mMinUsd));
+  else reasons.push("volume5m " + fmtUsd(c.vol5m));
+  if (c.mcap === null) { rejects.push("mcap tidak diketahui"); missing.push("mcap"); }
+  else if (c.mcap < CFG.newPoolMcapMinUsd)
+    rejects.push("mcap " + fmtUsd(c.mcap) + " < " + fmtUsd(CFG.newPoolMcapMinUsd));
+  else reasons.push("mcap " + fmtUsd(c.mcap));
+
+  // Authority wajib mati bila terukur; tidak diketahui = hati-hati.
+  if (c.mintAuthority === true || c.freezeAuthority === true)
+    rejects.push("mint/freeze authority AKTIF (mint " +
+      (c.mintAuthority ? "ya" : "no") + ", freeze " +
+      (c.freezeAuthority ? "ya" : "no") + ")");
+  else if (c.mintAuthority === null || c.freezeAuthority === null) {
+    cautions.push("mint/freeze authority tidak diketahui");
+    missing.push("authority");
+  } else reasons.push("mint+freeze authority mati");
+  if (c.topHoldersPct === null) {
+    cautions.push("top holders tidak terukur"); missing.push("top holders %");
+  } else if (c.topHoldersPct > CFG.newPoolTopHoldersMaxPct)
+    rejects.push("top holders " + c.topHoldersPct.toFixed(1) + "% > " +
+      CFG.newPoolTopHoldersMaxPct + "%");
+  else reasons.push("top holders " + c.topHoldersPct.toFixed(1) + "%");
+  if (c.botsPct === null) {
+    cautions.push("bots tidak terukur"); missing.push("bots %");
+  } else if (c.botsPct > CFG.newPoolBotsMaxPct)
+    rejects.push("bots " + c.botsPct.toFixed(1) + "% > " + CFG.newPoolBotsMaxPct + "%");
+  else reasons.push("bots " + c.botsPct.toFixed(1) + "%");
+  if (c.vol30m === null) missing.push("volume30m");
+  if (c.feeActiveTvl30mPct === null) missing.push("fee/activeTVL 30m");
+  if (c.holders === null) missing.push("holders");
+  if (c.devPct === null) missing.push("dev %");
+  if (c.organicScore === null) missing.push("organic score");
+
+  const score = newPoolScoreOf(c);
+  let label = null;
+  if (!rejects.length && score.total < CFG.newPoolScoreMin)
+    rejects.push("skor " + score.total + " < " + CFG.newPoolScoreMin);
+  if (!rejects.length)
+    label = score.total >= CFG.newPoolScoreStrongMin && cautions.length === 0
+      ? "KUAT" : "BIASA";
+  return { label, score, reasons, cautions, rejects, missing, ageMin: age,
+    range: newPoolRange(c) };
+}
+
 // ------------------------------------------------------------------ pesan
 const safeText = (v, max = 40) =>
   String(v ?? "?").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) || "?";
@@ -803,6 +1023,60 @@ export function alertMessage(c, ev, nowMs) {
   return lines.join("\n").slice(0, 4000);
 }
 
+export function newPoolMessage(c, ev, nowMs) {
+  const p = ev.score.parts;
+  const authority = c.mintAuthority === null || c.freezeAuthority === null
+    ? "tidak diketahui (hati-hati)"
+    : "mint " + (c.mintAuthority ? "AKTIF" : "No") +
+      " · freeze " + (c.freezeAuthority ? "AKTIF" : "No");
+  const r = ev.range;
+  const lines = [
+    "🆕 NEW POOL DLMM " + ev.label + " — SKOR " + ev.score.total +
+      "/100 — " + safeText(c.symbol, 32),
+    "Skor: likuiditas " + p.likuiditas + "/20 · volume " + p.volume +
+      "/20 · tx " + p.tx + "/15 · fee " + p.fee + "/15 · mcap " +
+      p.mcap + "/10 · keamanan " + p.keamanan + "/20",
+    "Alasan: " + (ev.reasons.join("; ") || "-"),
+  ];
+  if (ev.cautions.length)
+    lines.push("Perlu hati-hati: " + ev.cautions.join("; "));
+  lines.push(
+    "Pool umur " + (ev.ageMin?.toFixed(0) ?? "?") + " mnt · bin step " +
+      (c.binStep ?? "?") + " · likuiditas/TVL " + fmtUsd(c.liq) +
+      " · activeTVL " + fmtUsd(c.activeTvl) + " · mcap " + fmtUsd(c.mcap),
+    "Volume 5m " + fmtUsd(c.vol5m) + " / 30m " + fmtUsd(c.vol30m) +
+      " · tx5m " + (c.tx5m ?? "?") +
+      (c.tx30m !== null ? " · tx30m " + c.tx30m : "") +
+      " · fee/activeTVL " +
+      (c.feeActiveTvl30mPct !== null
+        ? c.feeActiveTvl30mPct.toFixed(4) + "%/30m" : "?") +
+      (c.fee30mUsd !== null ? " (fee 30m " + fmtUsd(c.fee30mUsd) + ")" : ""),
+    "Harga " + (c.priceUsd !== null ? "$" + c.priceUsd.toPrecision(4) : "?") +
+      " · 5m " + fmtPct(c.price5m) + " / 30m " + fmtPct(c.price30m) +
+      " · volatilitas30m " +
+      (c.volatility30m !== null ? c.volatility30m.toFixed(2) : "?"),
+    "Holders " + (c.holders ?? "?") + " · top holders " +
+      (c.topHoldersPct?.toFixed(1) ?? "?") + "% (" +
+      safeText(c.topHoldersSource || "sumber tidak diketahui", 48) + ")" +
+      " · dev " + (c.devPct?.toFixed(2) ?? "?") + "%" +
+      " · bots " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
+      " · organic " + (c.organicScore?.toFixed(0) ?? "?"),
+    "Authority: " + authority,
+    "Saran range bid-ask SOL di bawah harga: -" + r.widthPct.toFixed(1) +
+      "%..0%" + (r.bins !== null ? " (~" + r.bins + " bin, plafon 69)" : "") +
+      (r.vola !== null ? " dari volatilitas30m x6" : " (volatilitas tidak terukur, lebar default)"),
+    "CA: " + c.token,
+    "Pool: " + c.pool,
+    "Meteora: https://app.meteora.ag/dlmm/" + encodeURIComponent(c.pool || ""),
+    "DexScreener: https://dexscreener.com/solana/" + encodeURIComponent(c.pool || c.token),
+    "GMGN: https://gmgn.ai/sol/token/" + encodeURIComponent(c.token),
+    "Sumber: Meteora new dlmm + data 30m per alamat pool + enrich Jupiter",
+    "Data masih kurang: " + (ev.missing.length ? ev.missing.join("; ") : "tidak ada"),
+    "⚠️ Pool baru risiko tinggi: bisa rug/dump dalam menit. Saringan, bukan saran beli.",
+  );
+  return lines.join("\n").slice(0, 4000);
+}
+
 // --------------------------------------------------------------- Telegram
 async function sendTelegram(text, fetcher = fetch) {
   if (!TG_TOKEN || !TG_CHAT) throw new Error("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID belum diisi");
@@ -831,6 +1105,8 @@ export async function scan(nowMs, fetcher = fetchJson) {
     ["meteora-dlmm-trending-5m", () => fetchMeteora("dlmm", "trending", "5m", fetcher)],
     ["meteora-damm_v2-new-1h", () => fetchMeteora("damm_v2", "new", "1h", fetcher)],
     ["meteora-dlmm-new-1h", () => fetchMeteora("dlmm", "new", "1h", fetcher)],
+    ["meteora-dlmm-newpool-1h", () => fetchMeteoraNewDlmm("1h", fetcher)],
+    ["meteora-dlmm-newpool-5m", () => fetchMeteoraNewDlmm("5m", fetcher)],
     ["gecko-new", () => fetchGecko("new_pools", fetcher)],
     ["gecko-trending", () => fetchGecko("trending_pools", fetcher)],
     ["dex-tokens", () => fetchDexTokens(fetcher)],
@@ -838,6 +1114,7 @@ export async function scan(nowMs, fetcher = fetchJson) {
   const settled = await Promise.allSettled(jobs.map(([, fn]) => fn()));
   const discovery = {};
   const byToken = new Map();
+  const newPoolByPool = new Map();
   settled.forEach((r, i) => {
     const name = jobs[i][0];
     if (r.status !== "fulfilled") {
@@ -846,6 +1123,13 @@ export async function scan(nowMs, fetcher = fetchJson) {
     }
     discovery[name] = r.value.length;
     for (const c of r.value) {
+      // Salinan per pool untuk tipe new pool, sebelum merge per token.
+      if ((name === "meteora-dlmm-newpool-5m" ||
+          name === "meteora-dlmm-newpool-1h") && c.pool) {
+        const copy = { ...c, sources: [...c.sources] };
+        if (!newPoolByPool.has(c.pool)) newPoolByPool.set(c.pool, copy);
+        else mergeCandidate(newPoolByPool.get(c.pool), copy);
+      }
       if (!byToken.has(c.token)) byToken.set(c.token, c);
       else mergeCandidate(byToken.get(c.token), c);
     }
@@ -885,9 +1169,52 @@ export async function scan(nowMs, fetcher = fetchJson) {
   const nearest = rejected
     .slice()
     .sort((a, b) => b.ev.score.total - a.ev.score.total)[0] || null;
+
+  // 🆕 NEW POOL DLMM: dinilai per pool dari discovery new dlmm.
+  const npAll = [...newPoolByPool.values()];
+  const npStage1 = [];
+  const npStage1Rejected = {};
+  for (const c of npAll) {
+    const r = newPoolStage1Reject(c, nowMs);
+    if (r) npStage1Rejected[r] = (npStage1Rejected[r] || 0) + 1;
+    else npStage1.push(c);
+  }
+  npStage1.sort((a, b) => newPoolRank(b) - newPoolRank(a));
+  const npEnrich = npStage1.slice(0, CFG.newPoolEnrichMax);
+  for (const c of npEnrich) {
+    await enrichNewPool(c, fetcher);
+    const g = gmgn.byToken.get(c.token);
+    if (g) {
+      c.sniperPct = c.sniperPct ?? g.sniperPct;
+      c.sniperCount = c.sniperCount ?? g.sniperCount;
+      c.bundlerHoldPct = c.bundlerHoldPct ?? g.bundlerHoldPct;
+    }
+    c.npEv = evaluateNewPool(c, nowMs);
+  }
+  const npPassed = npEnrich
+    .filter((c) => c.npEv.label !== null)
+    .sort((a, b) => b.npEv.score.total - a.npEv.score.total);
+  const npRejected = npEnrich.filter((c) => c.npEv.label === null);
+  const npReasonCounts = {};
+  for (const c of npRejected) {
+    const cat = (c.npEv.rejects[0] || "ditolak").split(" ")[0].toLowerCase();
+    npReasonCounts[cat] = (npReasonCounts[cat] || 0) + 1;
+  }
+  const npNearest = npRejected.slice()
+    .sort((a, b) => b.npEv.score.total - a.npEv.score.total)[0] || null;
+  const npNearestStage1 = npAll
+    .filter((c) => c.pairSol === true && newPoolStage1Reject(c, nowMs) !== null)
+    .sort((a, b) => newPoolRank(b) - newPoolRank(a))[0] || null;
+  if (npNearestStage1)
+    npNearestStage1.npStage1Reason = newPoolStage1Reject(npNearestStage1, nowMs);
+  const newPool = { candidates: npAll.length, stage1: npStage1.length,
+    stage1Rejected: npStage1Rejected, enriched: npEnrich.length,
+    passed: npPassed, rejected: npRejected,
+    reasonCounts: npReasonCounts, nearest: npNearest,
+    nearestStage1: npNearestStage1 };
   return { discovery, candidates: all.length, stage1: stage1.length,
     stage1Rejected, enriched: toEnrich.length, passed, rejected,
-    reasonCounts, nearest };
+    reasonCounts, nearest, newPool };
 }
 
 async function tick({ dryRun = false } = {}) {
@@ -907,17 +1234,49 @@ async function tick({ dryRun = false } = {}) {
       " age " + fmtAgeMin(r.nearest.ev.ageMin) +
       " ditolak: " + r.nearest.ev.rejects.join("; ")
     : "";
+  const np = r.newPool;
+  const npReasons = Object.entries({ ...np.stage1Rejected, ...np.reasonCounts })
+    .sort((a, b) => b[1] - a[1]).slice(0, 6)
+    .map(([k, v]) => k + "=" + v).join(" ");
+  const npNear = np.nearest
+    ? " · terdekat " + safeText(np.nearest.symbol, 24) + " skor " +
+      np.nearest.npEv.score.total + " umur " +
+      np.nearest.npEv.ageMin?.toFixed(0) + "mnt liq " + fmtUsd(np.nearest.liq) +
+      " mcap " + fmtUsd(np.nearest.mcap) + " vol5m " + fmtUsd(np.nearest.vol5m) +
+      " tx5m " + (np.nearest.tx5m ?? "?") +
+      " ditolak: " + np.nearest.npEv.rejects.join("; ")
+    : np.nearestStage1
+    ? " · terdekat " + safeText(np.nearestStage1.symbol, 24) + " umur " +
+      poolAgeMinOf(np.nearestStage1, nowMs)?.toFixed(0) + "mnt liq " +
+      fmtUsd(np.nearestStage1.liq) + " mcap " + fmtUsd(np.nearestStage1.mcap) +
+      " vol5m " + fmtUsd(np.nearestStage1.vol5m) +
+      " tx5m " + (np.nearestStage1.tx5m ?? "?") +
+      " ditolak tahap awal: " + np.nearestStage1.npStage1Reason
+    : "";
   console.log(new Date(nowMs).toISOString() + " scan discovery[" + disc +
     "] kandidat=" + r.candidates + " tahap1=" + r.stage1 +
     " enrich=" + r.enriched + " lolos=" + r.passed.length +
     " redflag=" + r.rejected.length + " alasan: " + reasons + near);
+  console.log("newpool kandidat=" + np.candidates + " tahap1=" + np.stage1 +
+    " enrich=" + np.enriched + " lolos=" + np.passed.length +
+    " ditolak=" + np.rejected.length + " alasan: " + npReasons + npNear);
   const toSend = r.passed
     .filter((c) => dryRun || !inCooldown(state, c, nowMs))
     .slice(0, CFG.maxPerScan);
+  // Token sama tidak dobel: trenches didahulukan, new pool token
+  // yang lolos trenches scan ini ditekan.
+  const trenchesTokens = new Set(r.passed.map((c) => c.token));
+  const npToSend = np.passed
+    .filter((c) => !trenchesTokens.has(c.token))
+    .filter((c) => dryRun || !inCooldownNewPool(state, c, nowMs))
+    .slice(0, CFG.newPoolMaxPerScan);
   if (dryRun) {
     for (const c of toSend)
-      console.log("--- DRY-RUN alert (tidak dikirim) ---\n" +
+      console.log("--- DRY-RUN alert trenches (tidak dikirim) ---\n" +
         alertMessage(c, c.ev, nowMs));
+    for (const c of npToSend)
+      console.log("--- DRY-RUN alert new pool (tidak dikirim) ---\n" +
+        newPoolMessage(c, c.npEv, nowMs));
     return r;
   }
   let sent = 0;
@@ -933,8 +1292,22 @@ async function tick({ dryRun = false } = {}) {
         String(e?.message || e).slice(0, 200));
     }
   }
+  for (const c of npToSend) {
+    try {
+      await sendTelegram(newPoolMessage(c, c.npEv, nowMs));
+      state.alertedNewPool[c.pool] = nowMs;
+      sent++;
+      console.log("alert new pool terkirim " + safeText(c.symbol, 24) + " " +
+        c.npEv.label + " skor " + c.npEv.score.total);
+    } catch (e) {
+      console.error("gagal kirim alert new pool " + safeText(c.symbol, 24) + ": " +
+        String(e?.message || e).slice(0, 200));
+    }
+  }
   for (const [k, v] of Object.entries(state.alerted))
     if (nowMs - v > CFG.cooldownMs * 4) delete state.alerted[k];
+  for (const [k, v] of Object.entries(state.alertedNewPool))
+    if (nowMs - v > CFG.newPoolCooldownMs * 4) delete state.alertedNewPool[k];
   state.ticks++;
   saveState(state);
   return { ...r, sent };
@@ -1123,6 +1496,86 @@ function selfTest() {
   const st = { alerted: { [good().token]: now - 1000 } };
   eq("cooldown aktif", inCooldown(st, good(), now), true);
   eq("cooldown lewat", inCooldown(st, good(), now + CFG.cooldownMs + 1), false);
+  // 🆕 NEW POOL DLMM
+  const goodPool = () => {
+    const c = blankCandidate("TokenMint1111111111111111111111111111111111");
+    Object.assign(c, {
+      symbol: "NEW", pool: "NewPool111111111111111111111111111111111111",
+      poolType: "dlmm", dex: "meteora-dlmm", sources: ["Meteora"],
+      pairSol: true, liq: 25_000, activeTvl: 20_000, binStep: 50,
+      mcap: 200_000, vol5m: 6_000, vol30m: 25_000, tx5m: 80, tx30m: 300,
+      fee30mUsd: 60, feeActiveTvl30mPct: 0.3, price5m: 5, price30m: 20,
+      volatility30m: 3, priceUsd: 0.001,
+      createdAtMs: now - 20 * 60000, poolCreatedAtMs: now - 20 * 60000,
+      holders: 600, topHoldersPct: 30,
+      topHoldersSource: "Jupiter audit.topHoldersPercentage",
+      devPct: 2, botsPct: 10, organicScore: 80,
+      mintAuthority: false, freezeAuthority: false,
+    });
+    return c;
+  };
+  const evPool = evaluateNewPool(goodPool(), now);
+  eq("new pool lolos label KUAT", evPool.label, "KUAT");
+  eq("new pool skor >=70", evPool.score.total >= 70, true);
+  eq("new pool stage1 lolos", newPoolStage1Reject(goodPool(), now), null);
+  const poolCases = [
+    ["pool tua 61 mnt", (c) => { c.poolCreatedAtMs = now - 61 * 60000; }],
+    ["likuiditas pool kecil", (c) => { c.liq = 4_000; }],
+    ["tx5m sedikit", (c) => { c.tx5m = 4; }],
+    ["volume5m lemah", (c) => { c.vol5m = 400; }],
+    ["mcap kecil", (c) => { c.mcap = 15_000; }],
+    ["authority aktif", (c) => { c.mintAuthority = true; }],
+    ["top holders tinggi", (c) => { c.topHoldersPct = 60; }],
+    ["bots tinggi", (c) => { c.botsPct = 50; }],
+    ["pair bukan SOL", (c) => { c.pairSol = false; }],
+    ["bukan DLMM", (c) => { c.poolType = "damm_v2"; }],
+  ];
+  for (const [name, mutate] of poolCases) {
+    const c = goodPool(); mutate(c);
+    eq("new pool " + name + " ditolak", evaluateNewPool(c, now).label, null);
+  }
+  const poolUnknownAuth = goodPool();
+  poolUnknownAuth.mintAuthority = null; poolUnknownAuth.freezeAuthority = null;
+  const evUnknownAuth = evaluateNewPool(poolUnknownAuth, now);
+  eq("new pool authority tidak diketahui tetap lolos BIASA",
+    evUnknownAuth.label, "BIASA");
+  eq("new pool authority tidak diketahui dinyatakan",
+    evUnknownAuth.cautions.some((x) => x.includes("authority tidak diketahui")), true);
+  const poolYoung = goodPool();
+  poolYoung.poolCreatedAtMs = now - 2 * 60000;
+  eq("new pool umur 2 mnt tidak kena kriteria trenches",
+    evaluateNewPool(poolYoung, now).label !== null, true);
+  const range = newPoolRange(goodPool());
+  eq("range bins plafon 69", range.bins <= 69, true);
+  eq("range lebar dari volatilitas", Math.round(range.widthPct), 18);
+  const poolMsg = newPoolMessage(goodPool(), evPool, now);
+  eq("pesan new pool judul", poolMsg.startsWith(
+    "🆕 NEW POOL DLMM KUAT — SKOR " + evPool.score.total + "/100"), true);
+  eq("pesan new pool risiko tinggi", poolMsg.includes("Pool baru risiko tinggi"), true);
+  eq("pesan new pool bin step", poolMsg.includes("bin step 50"), true);
+  eq("pesan new pool range", poolMsg.includes("range bid-ask"), true);
+  eq("pesan new pool fee", poolMsg.includes("fee/activeTVL 0.3000%/30m"), true);
+  const stPool = { alertedNewPool: { [goodPool().pool]: now - 1000 } };
+  eq("cooldown new pool aktif", inCooldownNewPool(stPool, goodPool(), now), true);
+  eq("cooldown new pool lewat",
+    inCooldownNewPool(stPool, goodPool(), now + CFG.newPoolCooldownMs + 1), false);
+  const met30 = meteoraPool({
+    pool_address: "PoolZ", pool_type: "dlmm", tvl: 30000, active_tvl: 25000,
+    volume: 40000, swap_count: 500, fee: 80, fee_active_tvl_ratio: 0.32,
+    volatility: 2.5, pool_price_change_pct: 10,
+    pool_created_at: now - 1800000,
+    dlmm_params: { bin_step: 100 },
+    token_x: { address: "TokenMint1111111111111111111111111111111111",
+      symbol: "NEW", price: 0.002, market_cap: 250000, holders: 700,
+      top_holders_pct: 28, dev_balance_pct: 1, organic_score: 75,
+      has_mint_authority: false, has_freeze_authority: false },
+    token_y: { address: SOL_MINT, symbol: "SOL" },
+  }, "30m");
+  eq("meteora 30m vol30m", met30.vol30m, 40000);
+  eq("meteora 30m bin step", met30.binStep, 100);
+  eq("meteora 30m fee ratio", met30.feeActiveTvl30mPct, 0.32);
+  eq("meteora 30m poolType", met30.poolType, "dlmm");
+
   eq("redact token telegram",
     redactUrl("https://api.telegram.org/bot123:RAHASIA/sendMessage"),
     "https://api.telegram.org/bot***/sendMessage");

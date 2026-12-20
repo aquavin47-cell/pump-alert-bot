@@ -1,8 +1,15 @@
-# 🌿 Bot Alert Trenches Solana → Telegram
+# 🌿 Bot Alert Trenches + 🆕 New Pool DLMM Solana → Telegram
 
-Satu-satunya alert: token trenches Solana (terutama Meteora DBC
-dan pool baru), pair **token/SOL saja**, dinilai dengan kriteria
-Mulyo (21 Des 2026). Kesimpulan di judul pesan:
+Dua tipe alert, pair **token/SOL saja**:
+
+1. **Trenches** — token trenches Solana (terutama Meteora DBC
+   dan pool baru), dinilai dengan kriteria Mulyo (21 Des 2026).
+2. **🆕 NEW POOL DLMM** — pool Meteora DLMM baru umur ≤60
+   menit (ditambah 21 Des 2026), label KUAT/BIASA berskor.
+   Token yang sama tidak dobel di scan yang sama: trenches
+   didahulukan, new pool-nya ditekan.
+
+Kesimpulan trenches di judul pesan:
 
 - **🟢 Relatif Sehat** — skor ≥70, tanpa catatan hati-hati.
   Saran: bisa dipantau.
@@ -41,7 +48,41 @@ walau lolos saringan.
   volume 20 + tx 10 + umur/progress 10 + konsentrasi holder 15
   + organik/bots/dev 10.
 
-## Red flag (ditolak, hanya log)
+## 🆕 NEW POOL DLMM (tipe kedua)
+
+Pool Meteora DLMM baru dari discovery `new` timeframe 5m/1j,
+dinilai per pool. Kriteria trenches umur >10 menit **tidak**
+dipakai di tipe ini. Syarat (default, semua via `.env`):
+
+- Umur pool ≤60 menit (`NEWPOOL_AGE_MAX_MINUTES`), pair
+  token/SOL saja (stable/SOL ditolak).
+- Likuiditas pool (TVL) ≥$5.000 (`NEWPOOL_LIQ_MIN_USD`),
+  tx 5m ≥5 (`NEWPOOL_TX5M_MIN`), volume 5m ≥$500
+  (`NEWPOOL_VOL5M_MIN_USD`), mcap ≥$20.000
+  (`NEWPOOL_MCAP_MIN_USD`).
+- Mint/freeze authority mati wajib bila terukur; aktif =
+  ditolak, tidak diketahui = lolos label BIASA dengan catatan
+  hati-hati dinyatakan di pesan.
+- Top holders ≤50% (`NEWPOOL_TOP_HOLDERS_MAX_PCT`) dan bots
+  ≤35% (`NEWPOOL_BOTS_MAX_PCT`) bila terukur; tidak terukur =
+  catatan hati-hati + data kurang.
+- Skor 0–100 ≥50 (`NEWPOOL_SCORE_MIN`) = likuiditas 20 +
+  volume 20 + tx 15 + fee 15 + mcap 10 + keamanan 20.
+  Label **KUAT** bila skor ≥70 (`NEWPOOL_SCORE_STRONG_MIN`)
+  tanpa catatan hati-hati, selain itu **BIASA**.
+- Data 30m (volume, tx, fee, fee/activeTVL, volatilitas)
+  diambil per alamat pool dari Meteora Pool Discovery
+  (`filter_by=pool_address=...`, terprobe live), karena pool
+  baru sering belum masuk daftar trending 30m. Enrich Jupiter
+  untuk bots/authority/top holders, maks
+  `NEWPOOL_ENRICH_MAX` (default 12) kandidat/scan.
+- Saran range bid-ask SOL di bawah harga: lebar dari
+  volatilitas 30m ×6, plafon 69 bin memakai bin_step pool.
+- Cooldown terpisah `NEWPOOL_COOLDOWN_MIN` (default 60 menit)
+  per pool, maks `NEWPOOL_MAX_PER_SCAN` (default 2) per scan.
+  Pool baru risiko tinggi, dinyatakan di pesan.
+
+## Red flag trenches (ditolak, hanya log)
 
 - Likuiditas terlalu kecil dibanding volume: volume 1j
   >10x likuiditas (`VOL1H_LIQ_RATIO_MAX`; >5x = hati-hati).
@@ -94,13 +135,20 @@ menjamin token bersih.
 
 ## Pesan Telegram
 
-Kesimpulan + skor + rincian komponen, saran, alasan poin
-singkat, catatan hati-hati, data kunci (likuiditas, mcap,
+Trenches: kesimpulan + skor + rincian komponen, saran, alasan
+poin singkat, catatan hati-hati, data kunci (likuiditas, mcap,
 volume 5m/1j, tx, pair age, harga 5m/1j, progress DBC,
 authority, top holders + sumber metriknya, holders, dev, bots,
 organic, bundler, sniper, insider), red flag yang dicek, CA,
 pool, link DexScreener/GMGN/Meteora, sumber data, dan data
 yang masih kurang.
+
+New pool: label KUAT/BIASA + skor + rincian, alasan, catatan
+hati-hati, umur pool menit, bin step, likuiditas/activeTVL,
+mcap, volume 5m/30m, tx, fee/activeTVL 30m, harga,
+holders/top/dev/bots/organic/authority, saran range bid-ask
+fleksibel, CA, pool, link, data masih kurang, peringatan pool
+baru risiko tinggi.
 
 ## Pasang di VPS
 
@@ -130,6 +178,8 @@ detik), tanpa argumen sekali jalan, `--dry-run` tanpa kirim dan
 tanpa tulis state, `self-test` tanpa jaringan. Cooldown
 `ALERT_COOLDOWN_MIN` (default 60 menit) per token, maks
 `ALERT_MAX_PER_SCAN` (default 3) alert per scan urut skor.
-State di `state-trenches.json` (state bot lama tidak dipakai).
+State di `state-trenches.json` (state bot lama tidak dipakai;
+cooldown trenches per token dan new pool per pool terpisah).
 Log scan mencatat discovery per sumber, kandidat, tahap awal,
-enrich, lolos, red flag, alasan tolak, dan kandidat terdekat.
+enrich, lolos, red flag, alasan tolak, dan kandidat terdekat
+untuk kedua tipe.
