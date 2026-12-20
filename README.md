@@ -1,6 +1,6 @@
 # Bot alert DLMM Solana → Telegram
 
-Khusus Meteora DLMM, alert ke bot Telegram @cekmarket001_bot, dua
+Khusus Meteora DLMM, alert ke bot Telegram @cekmarket001_bot, tiga
 jenis berlabel jelas:
 
 - **🆕 NEW POOL DLMM** — pool DLMM baru umur ≤60 menit, likuiditas
@@ -13,6 +13,25 @@ jenis berlabel jelas:
   buy/sell + buy ratio bila ada, market cap, likuiditas, holders,
   umur pool, **fee/activeTVL pool DLMM terbaik (%/5m) + bin_step**,
   alamat pool, link DexScreener + GMGN.
+
+- **♻️ REVERSAL/PULLBACK DLMM** — pullback sehat: harga turun
+  **30–60% dari high 24 jam** pool DLMM terbaik (proxy `max_price`
+  timeframe 24j Meteora, bukan ATH leg persis), volume 5m ≥$5rb,
+  likuiditas pool ≥$10rb, tx 5m ≥10, mcap ≥$50rb, fee/activeTVL
+  ≥0,03%/5m (fee tetap tinggi saat harga stabil), harga 5m antara
+  −5% dan +20% (tidak jatuh bebas, belum kabur naik), **buy ratio 5m
+  >50%** (buyer kembali; dari Jupiter `stats5m` buy/sell volume,
+  fallback hitungan buy/sell GMGN/Gecko), holders ≥300 dan perubahan
+  holder 24j ≥−5% (tidak distribusi), unique LP 24j ≥−20% (tidak LP
+  exodus), top holder ≤50%, dev ≤5%, bots ≤35%, organic ≥40, pool
+  umur ≥60 menit, authority aktif ditolak, pair SOL-only dan
+  DLMM-only tetap. Cooldown terpisah 60 menit, maks 2/scan. Pesan
+  menampilkan % turun dari high, buy ratio, fee, pool. Ini tanda
+  probabilitas pullback sehat, **bukan kepastian reversal** — token
+  yang turun 30–60% bisa lanjut turun; yang dicari kombinasi volume
+  jual melemah + buyer kembali + holder/LP stabil.
+
+Semua tipe alert juga melewati **filter anti-slow-rug** (lihat bawah).
 
 Ambang di atas sudah dilonggarkan atas perintah Mulyo (dari volume
 $100rb, likuiditas new pool $10rb, umur 30 menit, cooldown 30 menit).
@@ -114,3 +133,56 @@ dengan alasan tercatat di log scan. Stable dikenali dari mint dikenal
 stable (USDC, USDT, PYUSD, USD1, USDG, FDUSD, DAI, USDS, USDE, USDY,
 UXD, CASH). Matikan dengan `PAIR_SOL_ONLY=0` di `.env`, lalu restart
 PM2.
+
+## Filter anti-slow-rug (SLOWRUG_*)
+
+Slow rug = likuiditas dikuras pelan-pelan, bukan sekali cabut: harga
+bleed tanpa pantulan, dev/top distribusi sedikit-sedikit, holder
+turun perlahan, volume terlihat hidup (wash) tapi harga tidak pulih,
+LP removal kecil berulang, buy ratio lemah berkepanjangan. Filter ini
+berlaku untuk **semua** tipe alert (new pool, pump, ♻️ reversal),
+penolakan tercatat dengan awalan `slowrug:` di log scan.
+
+Cara deteksi dari data yang tersedia:
+
+- **Hard reject**: organic score <40, bots >35%, top holder >55%,
+  dev balance >5% (Jupiter audit + token_x Meteora, bila datanya ada).
+- **Sinyal pola** (perlu ≥2, `SLOWRUG_MIN_SIGNALS`): bleed
+  likuiditas+harga bersamaan (Jupiter stats: 1j liq ≤−15% & harga
+  ≤−10%, atau 6j ≤−25%/≤−20%, atau 24j ≤−40%/≤−30%; fallback TVL
+  pool 24j Meteora), holder turun (24j ≤−10% atau 6j ≤−7%), unique
+  LP 24j ≤−25% (proxy LP removal berulang), buy ratio 5m <40%,
+  wash bleed (volume 5m ≥0,5× likuiditas tapi harga 5m turun dan buy
+  ratio <45%), dan **riwayat pool di state**: bot loop tiap menit
+  mencatat likuiditas+harga+holders per pool tiap 5 menit
+  (`SLOWRUG_SAMPLE_MIN`, simpan 6 jam, maks 300 pool, 72 titik/pool
+  supaya state tidak membengkak) — likuiditas turun ≥20% bertahap
+  (≥60% langkah turun) + harga turun ≥10% dalam rentang ≥30 menit =
+  sinyal kuras; kuras parah (liq ≤−40% & harga ≤−30%) dihitung dua
+  sinyal. Sinyal timeframe lebih panjang dari umur pool dilewati.
+
+Batasnya jujur: tanpa data riwayat on-chain penuh (transfer dev,
+remove-liquidity per wallet), ini deteksi pola permukaan dari API
+agregat + riwayat tick bot sendiri — bisa false positive (token sehat
+yang sedang koreksi dalam) dan false negative (kuras lebih pelan dari
+ambang). Matikan dengan `SLOWRUG_ENABLED=0`.
+
+Setelan reversal: `REVERSAL_DROP_MIN_PCT` (30), `REVERSAL_DROP_MAX_PCT`
+(60), `REVERSAL_VOL5M_MIN` (5000), `REVERSAL_MIN_LIQ` (10000),
+`REVERSAL_MIN_TX` (10), `REVERSAL_MIN_MCAP` (50000),
+`REVERSAL_FEE_MIN_PCT` (0.03), `REVERSAL_BUY_RATIO_MIN` (50),
+`REVERSAL_PRICE5M_MIN_PCT` (-5), `REVERSAL_PRICE5M_MAX_PCT` (20),
+`REVERSAL_MIN_POOL_AGE_MIN` (60), `REVERSAL_MIN_HOLDERS` (300),
+`REVERSAL_TOP10_MAX` (50), `REVERSAL_DEV_MAX` (5),
+`REVERSAL_BOTS_MAX` (35), `REVERSAL_ORGANIC_MIN` (40),
+`REVERSAL_HOLDERS_CHANGE_MIN_PCT` (-5),
+`REVERSAL_UNIQUE_LPS_CHANGE_MIN_PCT` (-20), `REVERSAL_COOLDOWN_MIN`
+(60), `REVERSAL_MAX_PER_SCAN` (2).
+
+Setelan slow rug: `SLOWRUG_ENABLED` (1), `SLOWRUG_MIN_SIGNALS` (2),
+`SLOWRUG_ORGANIC_MIN` (40), `SLOWRUG_BOTS_MAX` (35),
+`SLOWRUG_TOP10_MAX` (55), `SLOWRUG_DEV_MAX` (5),
+`SLOWRUG_BUY_RATIO_WEAK` (40), `SLOWRUG_HISTORY_LIQ_DROP_PCT` (20),
+`SLOWRUG_HISTORY_PRICE_DROP_PCT` (10),
+`SLOWRUG_HISTORY_MIN_SPAN_MIN` (30), `SLOWRUG_SAMPLE_MIN` (5),
+`SLOWRUG_HISTORY_HOURS` (6), `SLOWRUG_HISTORY_MAX_POOLS` (300).
