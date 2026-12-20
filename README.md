@@ -103,3 +103,14 @@ atau cek manual, dan `--dry-run` untuk tes tanpa kirim Telegram.
 
 Token Telegram dan key GMGN hanya di `.env` VPS — jangan commit,
 jangan kirim lewat chat. Bot ini alert saja, tidak trading.
+
+## Pair SOL saja (PAIR_SOL_ONLY)
+
+Default `PAIR_SOL_ONLY=1`: hanya pool DLMM berpasangan token/SOL yang
+jadi alert, untuk NEW POOL dan PUMP. Pool stable/SOL (mis. USDC/SOL,
+SOL/USDT), stable/stable, token/USDC, dan pool tanpa SOL ditolak
+dengan alasan tercatat di log scan. Stable dikenali dari mint dikenal
+(USDC, USDT, PYUSD), tag `stable` dari Meteora/Jupiter, atau simbol
+stable (USDC, USDT, PYUSD, USD1, USDG, FDUSD, DAI, USDS, USDE, USDY,
+UXD, CASH). Matikan dengan `PAIR_SOL_ONLY=0` di `.env`, lalu restart
+PM2.

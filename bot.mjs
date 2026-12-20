@@ -51,7 +51,34 @@ const CFG = {
   cooldownMs: Number(env.ALERT_COOLDOWN_MIN || 15) * 60_000,
   maxPerScan: Number(env.ALERT_MAX_PER_SCAN || 3),
   loopIntervalMs: Math.max(10, Number(env.LOOP_INTERVAL_SEC || 60)) * 1000,
+  pairSolOnly: (env.PAIR_SOL_ONLY ?? "1") !== "0", // hanya token/SOL, pair stable ditolak
 };
+
+// Pair SOL saja (perintah Mulyo): satu sisi wrapped SOL, sisi lain
+// bukan stablecoin. Stable dikenali dari mint dikenal, tag "stable"
+// Jupiter/Meteora, atau simbol stable.
+const SOL_MINT = "So11111111111111111111111111111111111111112";
+const STABLE_MINTS = new Set([
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
+  "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
+  "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo", // PYUSD
+]);
+const STABLE_SYMBOLS = new Set(["USDC","USDT","PYUSD","USD1","USDG","FDUSD","DAI","USDS","USDE","USDY","UXD","CASH","USDC.E","USDT.E"]);
+const isStableSide = (side) => Boolean(side) && (
+  STABLE_MINTS.has(side.mint) ||
+  (side.tags || []).includes("stable") ||
+  STABLE_SYMBOLS.has(String(side.symbol || "").toUpperCase()));
+export function pairReject(pool) {
+  if (!CFG.pairSolOnly || !pool) return null;
+  const x = pool.pairX, y = pool.pairY;
+  if (!x || !y) return "pair pool tidak diketahui";
+  const label = (x.symbol || "?") + "/" + (y.symbol || "?");
+  const xSol = x.mint === SOL_MINT, ySol = y.mint === SOL_MINT;
+  if (xSol === ySol) return "pair bukan token/SOL (" + label + ")";
+  const other = xSol ? y : x;
+  if (isStableSide(other)) return "pair stable ditolak (" + label + ")";
+  return null;
+}
 
 const num = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v) : null);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -204,6 +231,8 @@ function meteoraPool(p) {
     createdAtMs: num(p.pool_created_at),
     mintAuthority: p.token_x?.has_mint_authority === true,
     freezeAuthority: p.token_x?.has_freeze_authority === true,
+    pairX: { mint: p.token_x?.address || null, symbol: p.token_x?.symbol || null, tags: p.token_x?.tags || [] },
+    pairY: { mint: p.token_y?.address || null, symbol: p.token_y?.symbol || null, tags: p.token_y?.tags || [] },
   };
 }
 async function fetchMeteoraDlmm(kind, nowMs) {
@@ -222,6 +251,8 @@ async function fetchMeteoraDlmm(kind, nowMs) {
 // ------------------------------------------------------------------ filter
 export function pumpReject(c) {
   if (!c.dlmm) return "tidak punya pool DLMM";
+  const pr = pairReject(c.dlmm);
+  if (pr) return pr;
   if (c.vol5m === null || c.vol5m < CFG.pumpVol5mMin)
     return "volume 5m " + fmtUsd(c.vol5m) + " < " + fmtUsd(CFG.pumpVol5mMin);
   if (c.liq !== null && c.liq < CFG.pumpMinLiq)
@@ -235,6 +266,8 @@ export function pumpReject(c) {
 }
 export function newPoolReject(c, nowMs) {
   if (c.poolType !== "dlmm") return "bukan pool DLMM";
+  const pr = pairReject(c);
+  if (pr) return pr;
   if (c.createdAtMs === null) return "umur pool tidak diketahui";
   const ageMin = (nowMs - c.createdAtMs) / 60000;
   if (ageMin < 0 || ageMin > CFG.newPoolMaxAgeMin)
@@ -347,7 +380,9 @@ async function runTick(dryRun) {
     for (const c of all) {
       if (c.poolType !== "dlmm") continue;
       const prev = dlmmByToken.get(c.token);
-      if (!prev || (c.feeActiveTvlPct ?? -1) > (prev.feeActiveTvlPct ?? -1))
+      const cOk = !pairReject(c), prevOk = prev ? !pairReject(prev) : false;
+      if (!prev || (cOk && !prevOk) ||
+          (cOk === prevOk && (c.feeActiveTvlPct ?? -1) > (prev.feeActiveTvlPct ?? -1)))
         dlmmByToken.set(c.token, c);
     }
     for (const c of byToken.values()) c.dlmm = dlmmByToken.get(c.token) || null;
@@ -470,8 +505,18 @@ else if (cmd === "--test" || cmd === "test") {
   eq("rank top", extractGmgnRank({ rank: [3] }), [3]);
   eq("data array", extractGmgnRank({ data: [4] }), [4]);
   eq("rank rusak", extractGmgnRank({ data: {} }), null);
+  const solSide = { mint: SOL_MINT, symbol: "SOL", tags: [] };
+  const tokSide = { mint: "TokenMint1111111111111111111111111111111111", symbol: "TOK", tags: [] };
+  const usdcSide = { mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", symbol: "USDC", tags: ["stable"] };
   const base = { vol5m: 150_000, liq: 50_000, tx: 100, poolType: "dlmm",
-    dlmm: { feeActiveTvlPct: 0.01, binStep: 20 }, createdAtMs: Date.now() - 600_000 };
+    pairX: tokSide, pairY: solSide,
+    dlmm: { feeActiveTvlPct: 0.01, binStep: 20, pairX: tokSide, pairY: solSide },
+    createdAtMs: Date.now() - 600_000 };
+  eq("pair token/SOL diterima", pairReject(base), null);
+  eq("pair USDC/SOL ditolak", pairReject({ pairX: usdcSide, pairY: solSide }) !== null, true);
+  eq("pair token/USDC ditolak", pairReject({ pairX: tokSide, pairY: usdcSide }) !== null, true);
+  eq("pump USDC/SOL ditolak", pumpReject({ ...base, dlmm: { ...base.dlmm, pairX: usdcSide } }) !== null, true);
+  eq("new token/USDC ditolak", newPoolReject({ ...base, pairY: usdcSide }, Date.now()) !== null, true);
   eq("pump tanpa DLMM", pumpReject({ ...base, dlmm: null }), "tidak punya pool DLMM");
   eq("new bukan DLMM", newPoolReject({ ...base, poolType: "damm_v2" }, Date.now()), "bukan pool DLMM");
   eq("pump lolos", pumpReject(base), null);
