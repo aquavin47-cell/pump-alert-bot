@@ -83,7 +83,9 @@ jenis berlabel jelas:
   jebol tetap membuat posisi nyangkut token, dan varian flip yang
   pernah diuji untuk Meridian belum terbukti edge-nya setelah biaya.
 
-Semua tipe alert juga melewati **filter anti-slow-rug** (lihat bawah),
+Semua tipe alert juga melewati **gate volume basah** (volume 30m pool
+≥10% active TVL pool, `WET_VOL_TVL_30M_MIN_PCT`; lihat bawah) dan
+**filter anti-slow-rug** (lihat bawah),
 dan semua pesan menampilkan **skor 💸 printing** (lihat bawah) serta
 **📐 saran range fleksibel** yang sama dengan bot paper: lebar range
 dari volatilitas 30m pool × pengali per tipe (new/pump ×6, reversal
@@ -228,6 +230,27 @@ fee bisa berhenti kapan saja saat volume mati atau harga keluar
 range. Fee rate sesaat (5m/30m) juga bisa melonjak sesaat lalu
 hilang — label KUAT bukan jaminan hasil.
 
+## Gate volume basah 💧 (WET_VOL_TVL_30M_MIN_PCT)
+
+Berlaku untuk **semua** tipe alert (new, pump, ♻️ reversal, 🎣 curve,
+🔄 flip): volume 30 menit pool DLMM harus minimal **10% dari active
+TVL pool** (`WET_VOL_TVL_30M_MIN_PCT`, default 10; `0` = gate mati).
+Pool yang volumenya kering relatif terhadap likuiditas aktifnya tidak
+menghasilkan fee berarti untuk modal yang masuk. Volume 30m diambil
+dari fetch Meteora `timeframe=30m` yang sudah ada (tipe 5m memakai
+data 30m pool DLMM terbaiknya bila pool itu ketemu di daftar 30m;
+new pool memakai pool-nya sendiri). Rasio volume 30m/active TVL
+ditampilkan di semua pesan alert (baris 💧).
+
+**Data 30m tidak tersedia = ditolak** (fail-closed), konsisten dengan
+curve/flip yang sudah menolak kandidat tanpa data 30m. Pool yang
+tidak masuk daftar trending 30m Meteora (volume 30m di bawah $100
+atau di luar 200 pool teratas) praktis memang kering; konsekuensinya
+new pool yang sangat baru/sepi bisa tertolak gate ini walau lolos
+syarat new-pool lain. Penolakan tercatat di log scan dengan alasan
+`volume 30m/active TVL ... (pool kering, gate basah)` atau
+`data volume 30m/active TVL tidak tersedia (gate basah)`.
+
 ## Filter anti-slow-rug (SLOWRUG_*)
 
 Slow rug = likuiditas dikuras pelan-pelan, bukan sekali cabut: harga
@@ -314,6 +337,8 @@ Setelan printing: `PRINT_MODAL_SOL` (1), `PRINT_SOL_PRICE_USD`
 `PRINT_SEDANG_PCT_HOUR` (0.1), `PRINT_ACTIVE_RISK_MAX` (3000),
 `PRINT_ACTIVE_SWEET_MIN` (5000), `PRINT_ACTIVE_SWEET_MAX` (20000),
 `PRINT_ACTIVE_REMAH_MIN` (100000).
+
+Setelan gate basah: `WET_VOL_TVL_30M_MIN_PCT` (10, 0 = mati).
 
 Setelan slow rug: `SLOWRUG_ENABLED` (1), `SLOWRUG_MIN_SIGNALS` (2),
 `SLOWRUG_ORGANIC_MIN` (40), `SLOWRUG_BOTS_MAX` (35),
