@@ -1,6 +1,6 @@
 # Bot alert DLMM Solana → Telegram
 
-Khusus Meteora DLMM, alert ke bot Telegram @cekmarket001_bot, empat
+Khusus Meteora DLMM, alert ke bot Telegram @cekmarket001_bot, lima
 jenis berlabel jelas:
 
 - **🆕 NEW POOL DLMM** — pool DLMM baru umur ≤60 menit, likuiditas
@@ -52,6 +52,37 @@ jenis berlabel jelas:
   (setengah lebar range 24j, dibatasi) + perkiraan bin tiap sisi.
   Curve bukan jaminan fee > impermanent loss: tren kuat keluar
   range tetap merugikan.
+
+- **🔄 BID-ASK FLIP DLMM** — untuk strategi bid-ask flip (bid SOL di
+  bawah harga, setelah pantul flip jadi ask token di atas harga,
+  panen fee dua kaki osilasi): pool umur ≥12 jam, **lebar range 24j
+  15–40%** (proxy `min_price`/`max_price` timeframe 24j — amplitudo
+  cukup untuk dipanen, bukan tren liar; ini **bukan bukti pantulan
+  support-resistance 2–3× persis**), harga di 15–85% range,
+  **fee/activeTVL ≥0,15%/30m** (tiap flip bayar biaya transaksi, fee
+  rendah habis di situ), **volatilitas 30m band 2–6** (lebih
+  beramplitudo dari curve, tidak liar), harga tidak tren satu arah
+  (30m |Δ| ≤15%, 1j ≤20%, 6j ≤25%, 24j ≤30% dan tidak melebihi
+  lebar range), volume dua arah (buy ratio 5m 35–65% bila ada),
+  volume/TVL 30m ≥1%, tx 30m ≥30, wash ditolak, likuiditas ≥$10rb,
+  active TVL ≥$5rb, holders ≥500, mcap ≥$100rb, holder 24j ≥−5% dan
+  unique LP 24j ≥−20% (lantai range tidak rapuh), top holder ≤50%,
+  dev ≤5%, bots ≤35%, organic ≥40, authority aktif ditolak,
+  pair SOL-only dan DLMM-only tetap. Bila riwayat harga di state
+  cukup (≥6 titik, rentang ≥60 menit — riwayat yang sama dengan
+  deteksi slow rug), arah gerak harga harus berganti ≥2×
+  (`FLIP_MIN_BOUNCES`, gerak <0,5% dianggap noise) sebagai bukti
+  osilasi terukur; riwayat belum cukup (bot baru jalan) kandidat
+  lolos dari proxy range saja dan pesan menyatakannya. Kandidat
+  dinilai per pool dari daftar trending 30m yang sama dengan curve,
+  satu alert per token (pool fee30 tertinggi), ditekan bila token
+  sama sudah alert tipe lain di scan yang sama. Cooldown terpisah
+  120 menit, maks 2/scan. Pesan menampilkan lebar range, posisi
+  harga dalam range, fee/30m, volatilitas, dan saran bid sampai
+  lantai range / ask sampai atap range + perkiraan bin. Bukan
+  jaminan fee > biaya flip + IL: tren satu arah atau lantai range
+  jebol tetap membuat posisi nyangkut token, dan varian flip yang
+  pernah diuji untuk Meridian belum terbukti edge-nya setelah biaya.
 
 Semua tipe alert juga melewati **filter anti-slow-rug** (lihat bawah).
 
@@ -162,7 +193,7 @@ Slow rug = likuiditas dikuras pelan-pelan, bukan sekali cabut: harga
 bleed tanpa pantulan, dev/top distribusi sedikit-sedikit, holder
 turun perlahan, volume terlihat hidup (wash) tapi harga tidak pulih,
 LP removal kecil berulang, buy ratio lemah berkepanjangan. Filter ini
-berlaku untuk **semua** tipe alert (new pool, pump, ♻️ reversal, 🎣 curve),
+berlaku untuk **semua** tipe alert (new pool, pump, ♻️ reversal, 🎣 curve, 🔄 flip),
 penolakan tercatat dengan awalan `slowrug:` di log scan.
 
 Cara deteksi dari data yang tersedia:
@@ -219,6 +250,23 @@ page_size 200) + 24j (`min_price`/`max_price`/volatilitas 24j,
 page_size 500 — total pool DLMM volume 24j ≥$1rb hanya ±515 saat
 terprobe 20 Des 2026, jadi data range hampir tidak bolong) + Jupiter
 stats 1j/6j saat enrich.
+
+Setelan flip: `FLIP_MIN_POOL_AGE_HOURS` (12), `FLIP_MIN_LIQ`
+(10000), `FLIP_MIN_ACTIVE_TVL` (5000), `FLIP_FEE30_MIN_PCT` (0.15,
+fee/activeTVL %/30m), `FLIP_RANGE_WIDTH_MIN_PCT` (15),
+`FLIP_RANGE_WIDTH_MAX_PCT` (40), `FLIP_RANGE_POS_MIN` (15),
+`FLIP_RANGE_POS_MAX` (85), `FLIP_VOLA30_MIN` (2), `FLIP_VOLA30_MAX`
+(6), `FLIP_PRICE30M_MAX_ABS_PCT` (15), `FLIP_PRICE1H_MAX_ABS_PCT`
+(20), `FLIP_PRICE6H_MAX_ABS_PCT` (25), `FLIP_PRICE24H_MAX_ABS_PCT`
+(30), `FLIP_VOL_TVL30_MIN_PCT` (1), `FLIP_MIN_TX30M` (30),
+`FLIP_MIN_HOLDERS` (500), `FLIP_MIN_MCAP` (100000), `FLIP_TOP10_MAX`
+(50), `FLIP_DEV_MAX` (5), `FLIP_BOTS_MAX` (35), `FLIP_ORGANIC_MIN`
+(40), `FLIP_BUY_RATIO_MIN` (35), `FLIP_BUY_RATIO_MAX` (65),
+`FLIP_HOLDERS_CHANGE_MIN_PCT` (-5), `FLIP_UNIQUE_LPS_CHANGE_MIN_PCT`
+(-20), `FLIP_MIN_BOUNCES` (2), `FLIP_COOLDOWN_MIN` (120),
+`FLIP_MAX_PER_SCAN` (2). Data flip dari daftar pool 30m + range 24j
+yang sama dengan curve + Jupiter stats 1j/6j saat enrich + riwayat
+harga state bila cukup.
 
 Setelan slow rug: `SLOWRUG_ENABLED` (1), `SLOWRUG_MIN_SIGNALS` (2),
 `SLOWRUG_ORGANIC_MIN` (40), `SLOWRUG_BOTS_MAX` (35),

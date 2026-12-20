@@ -2,7 +2,9 @@
 // Bot alert Telegram Solana KHUSUS DLMM: NEW POOL DLMM + PUMP 5M +
 // ♻️ REVERSAL/PULLBACK (turun 30-60% dari high 24j, buyer kembali,
 // fee tetap tinggi) + 🎣 CURVE (pool matang sideways/range-bound,
-// fee tinggi, volatilitas rendah-sedang, panen fee osilasi).
+// fee tinggi, volatilitas rendah-sedang, panen fee osilasi) +
+// 🔄 BID-ASK FLIP (range 15-40% berosilasi, fee tinggi, volatilitas
+// sedang-tinggi tanpa tren satu arah, panen dua kaki).
 // Semua tipe melewati filter anti-slow-rug
 // (likuiditas dikuras pelan-pelan: bleed harga+likuiditas, holder
 // turun, LP menyusut, riwayat pool di state). Mode --loop untuk PM2
@@ -104,6 +106,36 @@ const CFG = {
   curveBuyRatioMax: Number(env.CURVE_BUY_RATIO_MAX || 65),
   curveCooldownMs: Number(env.CURVE_COOLDOWN_MIN || 120) * 60_000,
   curveMaxPerScan: Number(env.CURVE_MAX_PER_SCAN || 2),
+  // 🔄 bid-ask flip (range berosilasi, panen kaki turun + kaki naik)
+  flipMinPoolAgeHours: Number(env.FLIP_MIN_POOL_AGE_HOURS || 12),
+  flipMinLiq: Number(env.FLIP_MIN_LIQ || 10_000),
+  flipMinActiveTvl: Number(env.FLIP_MIN_ACTIVE_TVL || 5_000),
+  flipFee30MinPct: Number(env.FLIP_FEE30_MIN_PCT || 0.15), // fee/activeTVL %/30m
+  flipRangeWidthMinPct: Number(env.FLIP_RANGE_WIDTH_MIN_PCT || 15),
+  flipRangeWidthMaxPct: Number(env.FLIP_RANGE_WIDTH_MAX_PCT || 40),
+  flipRangePosMin: Number(env.FLIP_RANGE_POS_MIN || 15),
+  flipRangePosMax: Number(env.FLIP_RANGE_POS_MAX || 85),
+  flipVola30Min: Number(env.FLIP_VOLA30_MIN || 2),
+  flipVola30Max: Number(env.FLIP_VOLA30_MAX || 6),
+  flipPrice30mMaxAbsPct: Number(env.FLIP_PRICE30M_MAX_ABS_PCT || 15),
+  flipPrice1hMaxAbsPct: Number(env.FLIP_PRICE1H_MAX_ABS_PCT || 20),
+  flipPrice6hMaxAbsPct: Number(env.FLIP_PRICE6H_MAX_ABS_PCT || 25),
+  flipPrice24hMaxAbsPct: Number(env.FLIP_PRICE24H_MAX_ABS_PCT || 30),
+  flipVolTvl30MinPct: Number(env.FLIP_VOL_TVL30_MIN_PCT || 1),
+  flipMinTx30m: Number(env.FLIP_MIN_TX30M || 30),
+  flipMinHolders: Number(env.FLIP_MIN_HOLDERS || 500),
+  flipMinMcap: Number(env.FLIP_MIN_MCAP || 100_000),
+  flipTop10Max: Number(env.FLIP_TOP10_MAX || 50),
+  flipDevMax: Number(env.FLIP_DEV_MAX || 5),
+  flipBotsMax: Number(env.FLIP_BOTS_MAX || 35),
+  flipOrganicMin: Number(env.FLIP_ORGANIC_MIN || 40),
+  flipBuyRatioMin: Number(env.FLIP_BUY_RATIO_MIN || 35),
+  flipBuyRatioMax: Number(env.FLIP_BUY_RATIO_MAX || 65),
+  flipHoldersChangeMinPct: Number(env.FLIP_HOLDERS_CHANGE_MIN_PCT || -5),
+  flipUniqueLpsChangeMinPct: Number(env.FLIP_UNIQUE_LPS_CHANGE_MIN_PCT || -20),
+  flipMinBounces: Number(env.FLIP_MIN_BOUNCES || 2),
+  flipCooldownMs: Number(env.FLIP_COOLDOWN_MIN || 120) * 60_000,
+  flipMaxPerScan: Number(env.FLIP_MAX_PER_SCAN || 2),
   // anti-slow-rug (semua tipe alert)
   slowrugEnabled: (env.SLOWRUG_ENABLED ?? "1") !== "0",
   slowrugMinSignals: Number(env.SLOWRUG_MIN_SIGNALS || 2),
@@ -527,6 +559,114 @@ export function curveReject(c, nowMs) {
   return null;
 }
 
+// ------------------------------------------------------- 🔄 bid-ask flip
+// Flip memanen osilasi dua kaki: bid SOL di bawah harga, setelah
+// pantul flip jadi ask token di atas harga. Syarat: range 24j jelas
+// lebar 15-40% (proxy min/max_price timeframe 24j, BUKAN bukti
+// pantulan support-resistance 2-3x persis), fee/activeTVL tinggi
+// >=0,15%/30m (tiap flip bayar biaya), volatilitas 30m band 2-6
+// (amplitudo cukup, tidak liar), harga 30m/1j/6j/24j tidak bergerak
+// satu arah melebihi lebar range (tren membunuh flip), volume dua
+// arah (buy ratio 35-65%), likuiditas/holder/unique LP stabil.
+// Bila riwayat harga state cukup (>=6 titik, rentang >=60 mnt),
+// arah gerak harga harus berganti >= FLIP_MIN_BOUNCES kali — itu
+// bukti osilasi terukur; riwayat belum cukup = lolos proxy range
+// saja, dinyatakan di pesan. Bukan jaminan fee > biaya flip + IL.
+export function countBounces(historyPoints) {
+  const pts = (historyPoints || []).filter((p) => p[2] > 0);
+  if (pts.length < 6) return null;
+  const spanMin = (pts[pts.length - 1][0] - pts[0][0]) / 60000;
+  if (spanMin < 60) return null;
+  let dir = 0, bounces = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const chg = (pts[i][2] / pts[i - 1][2] - 1) * 100;
+    if (Math.abs(chg) < 0.5) continue; // gerak kecil = noise
+    const d = chg > 0 ? 1 : -1;
+    if (dir !== 0 && d !== dir) bounces++;
+    dir = d;
+  }
+  return bounces;
+}
+export function flipReject(c, nowMs, historyPoints) {
+  if (!c.dlmm) return "tidak punya pool DLMM";
+  if (c.token === SOL_MINT) return "token adalah SOL";
+  const pr = pairReject(c.dlmm);
+  if (pr) return pr;
+  const d = c.dlmm, t30 = d.tf30, t24 = d.tf24;
+  if (!t30) return "data 30m pool tidak tersedia";
+  if (!t24 || t24.maxPrice === null || t24.minPrice === null ||
+      t24.poolPrice === null || t24.maxPrice <= t24.minPrice || t24.minPrice <= 0)
+    return "data range 24j tidak tersedia";
+  if (d.createdAtMs === null) return "umur pool tidak diketahui";
+  const ageHours = (nowMs - d.createdAtMs) / 3600000;
+  if (ageHours < CFG.flipMinPoolAgeHours)
+    return "pool umur " + ageHours.toFixed(1) + " jam < " + CFG.flipMinPoolAgeHours + " jam (range belum terbukti)";
+  if (d.liq === null || d.liq < CFG.flipMinLiq)
+    return "likuiditas pool " + fmtUsd(d.liq) + " < " + fmtUsd(CFG.flipMinLiq);
+  if (d.activeTvl !== null && d.activeTvl !== undefined && d.activeTvl < CFG.flipMinActiveTvl)
+    return "active TVL " + fmtUsd(d.activeTvl) + " < " + fmtUsd(CFG.flipMinActiveTvl);
+  if (t30.feeActiveTvlPct === null || t30.feeActiveTvlPct < CFG.flipFee30MinPct)
+    return "fee/activeTVL " + (t30.feeActiveTvlPct?.toFixed(4) ?? "?") + "%/30m < " + CFG.flipFee30MinPct + "% (fee habis di biaya flip)";
+  const rangePos = ((t24.poolPrice - t24.minPrice) / (t24.maxPrice - t24.minPrice)) * 100;
+  const rangeWidthPct = (t24.maxPrice / t24.minPrice - 1) * 100;
+  c.flipRangePosPct = rangePos;
+  c.flipRangeWidthPct = rangeWidthPct;
+  if (rangeWidthPct < CFG.flipRangeWidthMinPct)
+    return "lebar range 24j " + rangeWidthPct.toFixed(0) + "% < " + CFG.flipRangeWidthMinPct + "% (amplitudo kurang, tidak layak flip)";
+  if (rangeWidthPct > CFG.flipRangeWidthMaxPct)
+    return "lebar range 24j " + rangeWidthPct.toFixed(0) + "% > " + CFG.flipRangeWidthMaxPct + "% (bukan range, tren liar)";
+  if (rangePos < CFG.flipRangePosMin || rangePos > CFG.flipRangePosMax)
+    return "harga di " + rangePos.toFixed(0) + "% range 24j (di tepi ekstrem, lantai/atap bisa jebol)";
+  if (t30.volatility === null || t30.volatility < CFG.flipVola30Min)
+    return "volatilitas 30m " + (t30.volatility?.toFixed(2) ?? "?") + " < " + CFG.flipVola30Min + " (osilasi terlalu sempit)";
+  if (t30.volatility > CFG.flipVola30Max)
+    return "volatilitas 30m " + t30.volatility.toFixed(2) + " > " + CFG.flipVola30Max + " (terlalu liar untuk flip)";
+  const trend = (label, v, max) => v !== null && v !== undefined && Math.abs(v) > max
+    ? "harga " + label + " " + fmtPct(v) + " (tren satu arah, flip nyangkut)" : null;
+  const tr = trend("30m", t30.priceChgPct, CFG.flipPrice30mMaxAbsPct) ||
+    trend("24j", t24.priceChgPct, Math.min(CFG.flipPrice24hMaxAbsPct, rangeWidthPct)) ||
+    trend("1j", c.jup?.stats1h?.priceChange, CFG.flipPrice1hMaxAbsPct) ||
+    trend("6j", c.jup?.stats6h?.priceChange, CFG.flipPrice6hMaxAbsPct);
+  if (tr) return tr;
+  const bounces = countBounces(historyPoints);
+  c.flipBounces = bounces;
+  if (bounces !== null && bounces < CFG.flipMinBounces)
+    return "riwayat harga baru " + bounces + "x ganti arah < " + CFG.flipMinBounces + "x (belum terbukti osilasi)";
+  if (t30.volumeTvlRatioPct !== null && t30.volumeTvlRatioPct !== undefined &&
+      t30.volumeTvlRatioPct < CFG.flipVolTvl30MinPct)
+    return "volume/TVL 30m " + t30.volumeTvlRatioPct.toFixed(2) + "% < " + CFG.flipVolTvl30MinPct + "%";
+  if (t30.swapCount !== null && t30.swapCount !== undefined && t30.swapCount < CFG.flipMinTx30m)
+    return "tx 30m " + t30.swapCount + " < " + CFG.flipMinTx30m;
+  if (t30.swapCount > 0 && t30.volume !== null && t30.volume / t30.swapCount > CFG.washAvgTxMax)
+    return "rata-rata " + fmtUsd(t30.volume / t30.swapCount) + "/tx 30m (wash)";
+  if (c.holders !== null && c.holders !== undefined && c.holders < CFG.flipMinHolders)
+    return "holders " + c.holders + " < " + CFG.flipMinHolders;
+  if (c.mcap !== null && c.mcap !== undefined && c.mcap < CFG.flipMinMcap)
+    return "mcap " + fmtUsd(c.mcap) + " < " + fmtUsd(CFG.flipMinMcap);
+  if (t24.holdersChangePct !== null && t24.holdersChangePct !== undefined &&
+      t24.holdersChangePct < CFG.flipHoldersChangeMinPct)
+    return "holders 24j " + fmtPct(t24.holdersChangePct) + " (distribusi, lantai range rapuh)";
+  if (t24.uniqueLpsChangePct !== null && t24.uniqueLpsChangePct !== undefined &&
+      t24.uniqueLpsChangePct < CFG.flipUniqueLpsChangeMinPct)
+    return "unique LP 24j " + fmtPct(t24.uniqueLpsChangePct) + " (LP exodus, lantai range rapuh)";
+  const top = c.topHoldersPct ?? d.topHoldersPct;
+  if (top !== null && top !== undefined && top > CFG.flipTop10Max)
+    return "top holder " + top.toFixed(1) + "% > " + CFG.flipTop10Max + "%";
+  if (d.devBalancePct !== null && d.devBalancePct !== undefined && d.devBalancePct > CFG.flipDevMax)
+    return "dev balance " + d.devBalancePct.toFixed(2) + "% > " + CFG.flipDevMax + "%";
+  if (c.botsPct !== null && c.botsPct !== undefined && c.botsPct > CFG.flipBotsMax)
+    return "bots " + c.botsPct.toFixed(1) + "% > " + CFG.flipBotsMax + "%";
+  const organic = c.organicScore ?? d.organicScore;
+  if (organic !== null && organic !== undefined && organic < CFG.flipOrganicMin)
+    return "organic score " + organic.toFixed(0) + " < " + CFG.flipOrganicMin;
+  if (c.buyRatio5m !== null && c.buyRatio5m !== undefined &&
+      (c.buyRatio5m < CFG.flipBuyRatioMin || c.buyRatio5m > CFG.flipBuyRatioMax))
+    return "buy ratio 5m " + c.buyRatio5m.toFixed(1) + "% (volume satu arah, bukan osilasi)";
+  if (c.mintAuthority || c.freezeAuthority || c.authorityActive)
+    return "mint/freeze authority aktif";
+  return null;
+}
+
 // ------------------------------------------------------- anti-slow-rug
 // Slow rug = likuiditas dikuras bertahap: bleed likuiditas+harga
 // 1j/6j/24j (Jupiter), holder turun perlahan, LP menyusut, buy ratio
@@ -704,6 +844,34 @@ const curveMessage = (c, nowMs) => {
     "\nCurve panen fee osilasi di tengah range; tren kuat keluar range = IL. Bukan jaminan fee > IL.";
 };
 
+const flipMessage = (c, nowMs) => {
+  const t30 = c.dlmm?.tf30, t24 = c.dlmm?.tf24;
+  // Jarak harga sekarang ke lantai/atap range 24j (proxy support/
+  // resistance): bid di kaki bawah, ask setelah pantul ke kaki atas.
+  const downPct = t24?.poolPrice > 0 ? (1 - t24.minPrice / t24.poolPrice) * 100 : null;
+  const upPct = t24?.poolPrice > 0 ? (t24.maxPrice / t24.poolPrice - 1) * 100 : null;
+  const binStep = c.dlmm?.binStep;
+  const bins = (pct) => binStep && pct > 0
+    ? Math.round(Math.log(1 + pct / 100) / Math.log(1 + binStep / 10000)) : null;
+  return "🔄 BID-ASK FLIP DLMM — " + c.symbol + "\n" +
+    "Range 24j lebar " + (c.flipRangeWidthPct?.toFixed(0) ?? "?") + "%" +
+    " · harga di " + (c.flipRangePosPct?.toFixed(0) ?? "?") + "% range" +
+    " · fee/activeTVL " + (t30?.feeActiveTvlPct?.toFixed(4) ?? "?") + "%/30m" +
+    " · volatilitas 30m " + (t30?.volatility?.toFixed(2) ?? "?") + "\n" +
+    "Harga 30m " + fmtPct(t30?.priceChgPct) + " / 24j " + fmtPct(t24?.priceChgPct) +
+    " · volume/TVL 30m " + (t30?.volumeTvlRatioPct?.toFixed(2) ?? "?") + "%" +
+    (c.flipBounces !== null && c.flipBounces !== undefined
+      ? " · riwayat " + c.flipBounces + "x ganti arah"
+      : " · riwayat osilasi belum cukup, proxy range saja") + "\n" +
+    "Saran flip: bid_ask SOL di bawah harga sampai -" + (downPct?.toFixed(0) ?? "?") + "%" +
+    (bins(downPct) ? " (~" + bins(downPct) + " bin)" : "") +
+    ", setelah pantul flip ask token di atas harga sampai +" + (upPct?.toFixed(0) ?? "?") + "%" +
+    (bins(upPct) ? " (~" + bins(upPct) + " bin)" : "") +
+    (binStep ? ", bin_step " + binStep : "") + "\n" +
+    commonLines(c, nowMs) +
+    "\nTiap flip bayar biaya transaksi; tren satu arah atau lantai range jebol = nyangkut token. Bukan jaminan fee > biaya flip + IL.";
+};
+
 // ---------------------------------------------------------------- telegram
 async function sendTelegram(text) {
   if (!TG_TOKEN || !TG_CHAT) throw new Error("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID belum diisi di .env");
@@ -821,7 +989,7 @@ async function runTick(dryRun) {
     for (const c of newPoolCandidates) c.dlmm = dlmmByToken.get(c.token) || c;
     const uniq = [...byToken.values()];
 
-    const alerts = [], rejected = { pump: {}, newPool: {}, reversal: {}, curve: {} };
+    const alerts = [], rejected = { pump: {}, newPool: {}, reversal: {}, curve: {}, flip: {} };
     const bump = (bag, reason) => { const k = reason.replace(/[0-9][0-9.,]*/g, "N"); bag[k] = (bag[k] || 0) + 1; };
     // Tahap 1: filter dasar per tipe. Reversal tahap 1 tanpa buy ratio
     // (butuh Jupiter), dinilai penuh setelah enrich.
@@ -853,7 +1021,7 @@ async function runTick(dryRun) {
     // 🎣 Curve dinilai per pool dari daftar 30m (pool matang sideways
     // sering tidak masuk trending 5m), digabung data token 5m bila ada.
     // Satu kandidat per token: pool fee30 tertinggi yang lolos tahap 1.
-    const curvePre = [], curveNear = [];
+    const curvePre = [], curveNear = [], flipPre = [], flipNear = [];
     const seenCurvePool = new Set();
     for (const p of curvePoolList) {
       if (seenCurvePool.has(p.pool)) continue;
@@ -885,14 +1053,31 @@ async function runTick(dryRun) {
             c.createdAtMs && (nowMs - c.createdAtMs) / 3600000 >= CFG.curveMinPoolAgeHours)
           curveNear.push({ c, reason: cr });
       }
+      // 🔄 Flip dinilai dari daftar pool 30m yang sama; kandidat
+      // terpisah (clone) supaya field range/riwayat tidak campur curve.
+      const fc = { ...c };
+      const fr = flipReject(fc, nowMs, state.history?.[p.pool]);
+      if (!fr) flipPre.push(fc);
+      else {
+        bump(rejected.flip, fr);
+        if ((fc.dlmm.tf30?.feeActiveTvlPct ?? 0) >= CFG.flipFee30MinPct &&
+            (fc.dlmm.liq ?? 0) >= CFG.flipMinLiq &&
+            fc.token !== SOL_MINT && !pairReject(fc.dlmm) &&
+            fc.createdAtMs && (nowMs - fc.createdAtMs) / 3600000 >= CFG.flipMinPoolAgeHours)
+          flipNear.push({ c: fc, reason: fr });
+      }
     }
     curvePre.sort((a, b) =>
       (b.dlmm.tf30.feeActiveTvlPct ?? 0) - (a.dlmm.tf30.feeActiveTvlPct ?? 0));
     const curvePreDedup = [...new Map(curvePre.map((c) => [c.token, c])).values()];
+    flipPre.sort((a, b) =>
+      (b.dlmm.tf30.feeActiveTvlPct ?? 0) - (a.dlmm.tf30.feeActiveTvlPct ?? 0));
+    const flipPreDedup = [...new Map(flipPre.map((c) => [c.token, c])).values()];
     // Enrich Jupiter hanya kandidat yang lolos tahap 1 (maks 30 token):
     // buy ratio, bots, organic, bleed untuk slow rug semua tipe.
     const enrichTokens = [...new Map(
-      [...pumpPass, ...newPass, ...revPre.slice(0, 20), ...curvePreDedup.slice(0, 20)]
+      [...pumpPass, ...newPass, ...revPre.slice(0, 20), ...curvePreDedup.slice(0, 20),
+        ...flipPreDedup.slice(0, 20)]
         .map((c) => [c.token, c])).values()]
       .slice(0, 40);
     let jupOk = 0;
@@ -914,7 +1099,7 @@ async function runTick(dryRun) {
     sources.jupiterEnrich = jupOk + "/" + enrichTokens.length;
     // New-pool dinilai per pool; salin data enrich token ke pool-nya.
     const enrichedByToken = new Map(enrichTokens.map((c) => [c.token, c]));
-    for (const c of [...newPass, ...curvePreDedup]) {
+    for (const c of [...newPass, ...curvePreDedup, ...flipPreDedup]) {
       const e = enrichedByToken.get(c.token);
       if (e && e !== c) for (const k of ["jup", "botsPct", "organicScore", "topHoldersPct", "authorityActive", "buyRatio5m"])
         if (c[k] === undefined) c[k] = e[k];
@@ -975,21 +1160,45 @@ async function runTick(dryRun) {
       curveTerdekat = { symbol: n.c.symbol,
         fee30Pct: +(n.c.dlmm.tf30.feeActiveTvlPct ?? 0).toFixed(4), alasan: n.reason };
     }
+    // 🔄 Flip tahap 2: cek penuh (Jupiter 1j/6j, bots, buy ratio dua
+    // arah) + slow rug; ditekan bila token sama sudah alert tipe lain.
+    const alertedTokens2 = new Set(alerts.map((a) => a.c.token));
+    let flipTerdekat = null;
+    for (const c of flipPreDedup) {
+      const fr = flipReject(c, nowMs, state.history?.[c.dlmm.pool]) || slowrugOf(c);
+      if (fr) {
+        bump(rejected.flip, fr);
+        if (!flipTerdekat) flipTerdekat = { symbol: c.symbol,
+          fee30Pct: +(c.dlmm.tf30.feeActiveTvlPct ?? 0).toFixed(4),
+          lebarRangePct: +(c.flipRangeWidthPct ?? 0).toFixed(1), alasan: fr };
+      } else if (!alertedTokens2.has(c.token))
+        alerts.push({ type: "flip", c, text: flipMessage(c, nowMs) });
+    }
+    if (!flipTerdekat && flipNear.length) {
+      flipNear.sort((a, b) =>
+        (b.c.dlmm.tf30.feeActiveTvlPct ?? 0) - (a.c.dlmm.tf30.feeActiveTvlPct ?? 0));
+      const n = flipNear[0];
+      flipTerdekat = { symbol: n.c.symbol,
+        fee30Pct: +(n.c.dlmm.tf30.feeActiveTvlPct ?? 0).toFixed(4),
+        lebarRangePct: +(n.c.flipRangeWidthPct ?? 0).toFixed(1), alasan: n.reason };
+    }
     // Token pump tanpa pool DLMM tercatat sebagai reject, bukan diam.
     for (const c of uniq)
       if (!c.dlmm && c.vol5m !== null && c.vol5m >= CFG.pumpVol5mMin)
         bump(rejected.pump, "tidak punya pool DLMM");
-    const sortKey = (a) => a.c.vol5m ?? (a.type === "curve" ? 20_000 : 0);
+    const sortKey = (a) => a.c.vol5m ?? (a.type === "curve" || a.type === "flip" ? 20_000 : 0);
     alerts.sort((a, b) => sortKey(b) - sortKey(a));
 
-    let sent = 0, skippedCooldown = 0, sentReversal = 0, sentCurve = 0;
+    let sent = 0, skippedCooldown = 0, sentReversal = 0, sentCurve = 0, sentFlip = 0;
     for (const a of alerts) {
       if (sent >= CFG.maxPerScan) break;
       if (a.type === "reversal" && sentReversal >= CFG.revMaxPerScan) continue;
       if (a.type === "curve" && sentCurve >= CFG.curveMaxPerScan) continue;
+      if (a.type === "flip" && sentFlip >= CFG.flipMaxPerScan) continue;
       const key = a.type + ":" + (a.type === "new" ? a.c.pool : a.c.token);
       const cooldown = a.type === "reversal" ? CFG.revCooldownMs
-        : a.type === "curve" ? CFG.curveCooldownMs : CFG.cooldownMs;
+        : a.type === "curve" ? CFG.curveCooldownMs
+        : a.type === "flip" ? CFG.flipCooldownMs : CFG.cooldownMs;
       if (state.alerted[key] && nowMs - state.alerted[key] < cooldown) { skippedCooldown++; continue; }
       if (dryRun) console.log("--- DRY-RUN ALERT ---\n" + a.text);
       else await sendTelegram(a.text);
@@ -997,11 +1206,12 @@ async function runTick(dryRun) {
       sent++;
       if (a.type === "reversal") sentReversal++;
       if (a.type === "curve") sentCurve++;
+      if (a.type === "flip") sentFlip++;
     }
     // Bersihkan cooldown lama.
     for (const k of Object.keys(state.alerted))
       if (nowMs - state.alerted[k] >
-          Math.max(CFG.cooldownMs, CFG.revCooldownMs, CFG.curveCooldownMs) * 4)
+          Math.max(CFG.cooldownMs, CFG.revCooldownMs, CFG.curveCooldownMs, CFG.flipCooldownMs) * 4)
         delete state.alerted[k];
     saveState(state);
 
@@ -1012,7 +1222,8 @@ async function runTick(dryRun) {
       lolosNewPool: alerts.filter((a) => a.type === "new").length,
       lolosReversal: alerts.filter((a) => a.type === "reversal").length,
       lolosCurve: alerts.filter((a) => a.type === "curve").length,
-      slowrugDitolak, reversalTerdekat, curveTerdekat,
+      lolosFlip: alerts.filter((a) => a.type === "flip").length,
+      slowrugDitolak, reversalTerdekat, curveTerdekat, flipTerdekat,
       poolRiwayat: Object.keys(state.history || {}).length,
       terkirim: sent, skipCooldown: skippedCooldown, rejected,
     }));
@@ -1153,6 +1364,36 @@ else if (cmd === "--test" || cmd === "test") {
     dlmm: { ...curveBase.dlmm, tf30: { ...curveBase.dlmm.tf30, volatility: 6 } } }, nowT) !== null, true);
   eq("curve pair stable ditolak", curveReject({ ...curveBase,
     dlmm: { ...curveBase.dlmm, pairX: usdcSide } }, nowT) !== null, true);
+  // 🔄 flip: range 24j lebar 30%, fee30 tinggi, vola 3,5, tanpa tren.
+  const flipBase = { ...curveBase, buyRatio5m: 55,
+    jup: { stats1h: { priceChange: 6 }, stats6h: { priceChange: -8 } },
+    dlmm: { ...curveBase.dlmm, createdAtMs: nowT - 2 * 24 * 3600000,
+      tf30: { feeActiveTvlPct: 0.25, volatility: 3.5, priceChgPct: 4,
+        volume: 60_000, volumeTvlRatioPct: 75, swapCount: 300 },
+      tf24: { maxPrice: 10.4, minPrice: 8, poolPrice: 9.2, priceChgPct: 5, volatility: 3,
+        holdersChangePct: 1, tvlChangePct: 2, uniqueLpsChangePct: 0 } } };
+  const histOsc = [9, 9.5, 9.1, 9.6, 9.2, 9.7, 9.3]
+    .map((p, i) => [nowT - (6 - i) * 20 * 60000, 80000, p, 5000]);
+  const histTrend = [8, 8.4, 8.8, 9.2, 9.6, 10, 10.4]
+    .map((p, i) => [nowT - (6 - i) * 20 * 60000, 80000, p, 5000]);
+  eq("flip lolos proxy range", flipReject({ ...flipBase }, nowT, []), null);
+  eq("flip lolos osilasi riwayat", flipReject({ ...flipBase }, nowT, histOsc), null);
+  eq("flip range sempit ditolak", flipReject({ ...flipBase,
+    dlmm: { ...flipBase.dlmm, tf24: { ...flipBase.dlmm.tf24, maxPrice: 8.8, poolPrice: 8.4 } } }, nowT, []) !== null, true);
+  eq("flip range lebar ditolak", flipReject({ ...flipBase,
+    dlmm: { ...flipBase.dlmm, tf24: { ...flipBase.dlmm.tf24, maxPrice: 13, poolPrice: 10 } } }, nowT, []) !== null, true);
+  eq("flip tren 30m ditolak", flipReject({ ...flipBase,
+    dlmm: { ...flipBase.dlmm, tf30: { ...flipBase.dlmm.tf30, priceChgPct: 25 } } }, nowT, []) !== null, true);
+  eq("flip fee rendah ditolak", flipReject({ ...flipBase,
+    dlmm: { ...flipBase.dlmm, tf30: { ...flipBase.dlmm.tf30, feeActiveTvlPct: 0.05 } } }, nowT, []) !== null, true);
+  eq("flip vola sempit ditolak", flipReject({ ...flipBase,
+    dlmm: { ...flipBase.dlmm, tf30: { ...flipBase.dlmm.tf30, volatility: 0.8 } } }, nowT, []) !== null, true);
+  eq("flip vola liar ditolak", flipReject({ ...flipBase,
+    dlmm: { ...flipBase.dlmm, tf30: { ...flipBase.dlmm.tf30, volatility: 9 } } }, nowT, []) !== null, true);
+  eq("flip buy ratio satu arah ditolak", flipReject({ ...flipBase, buyRatio5m: 80 }, nowT, []) !== null, true);
+  eq("flip riwayat satu arah ditolak", flipReject({ ...flipBase }, nowT, histTrend) !== null, true);
+  eq("flip pair stable ditolak", flipReject({ ...flipBase,
+    dlmm: { ...flipBase.dlmm, pairX: usdcSide } }, nowT, []) !== null, true);
   // Anti-slow-rug: sehat lolos, kuras bertahap ditolak.
   const healthy = { ...revBase, jup: { stats1h: { priceChange: 3, liquidityChange: 5, holderChange: 1 },
     stats6h: { priceChange: 10, liquidityChange: 8, holderChange: 3 },
