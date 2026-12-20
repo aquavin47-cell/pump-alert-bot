@@ -1,14 +1,19 @@
 # Bot alert DLMM Solana → Telegram
 
-Khusus Meteora DLMM, alert ke bot Telegram @cekmarket001_bot, lima
-jenis berlabel jelas:
+Khusus Meteora DLMM, alert ke bot Telegram @cekmarket001_bot, enam
+jenis berlabel jelas (lima sinyal + satu peringatan dump):
 
 - **🆕 NEW POOL DLMM** — pool DLMM baru umur ≤60 menit, likuiditas
   ≥$5rb, tx 5m ≥5. Bukan DAMM/PumpSwap/Raydium.
 - **🚀 PUMP 5M DLMM** — token volume 5 menit **≥$25rb** yang punya
   pool DLMM, likuiditas ≥$10rb, tx 5m ≥15, rata-rata volume/tx
   ≤$10rb (di atas itu ditolak wash), mint/freeze authority aktif
-  ditolak. Token pump tanpa pool DLMM ditolak dengan alasan tercatat
+  ditolak. **Arah wajib sehat**: harga 5m naik (`PUMP_PRICE5M_MIN_PCT`,
+  default >0%), buy ratio 5m >50% (`PUMP_BUY_RATIO_MIN`, wajib
+  terukur sesudah enrich Jupiter), dan volume 5m pool naik vs
+  rata-rata 5m dari volume 30m pool yang sama (`PUMP_VOL_SPIKE_MIN`,
+  default ≥1×, bila datanya ada). Volume besar tapi harga turun /
+  sell dominan **bukan pump** — itu dump/distribusi, lihat 📉. Token pump tanpa pool DLMM ditolak dengan alasan tercatat
   di log scan. Pesan berisi volume 5m, perubahan harga 5m, tx
   buy/sell + buy ratio bila ada, market cap, likuiditas, holders,
   umur pool, **fee/activeTVL pool DLMM terbaik (%/5m) + bin_step**,
@@ -83,10 +88,24 @@ jenis berlabel jelas:
   jebol tetap membuat posisi nyangkut token, dan varian flip yang
   pernah diuji untuk Meridian belum terbukti edge-nya setelah biaya.
 
-Semua tipe alert juga melewati **gate volume basah** (volume 30m pool
+- **📉 DUMP DLMM — PERINGATAN** — token ber-pool DLMM pair token/SOL
+  dengan volume 5m ≥$25rb (`DUMP_VOL5M_MIN`), likuiditas pool ≥$10rb,
+  tx 5m ≥15, harga jatuh tajam (5m ≤−8% `DUMP_PRICE5M_MAX_PCT`, atau
+  1j ≤−15% `DUMP_PRICE1H_MAX_PCT` dengan 5m masih negatif), dan
+  **buy ratio 5m ≤40%** (`DUMP_BUY_RATIO_MAX`, sell dominan wajib
+  terukur). Perubahan likuiditas 1j ditampilkan bila terukur
+  (menyusut ditandai). Ini **peringatan, bukan sinyal beli**: pesan
+  menyatakan jangan entry / pertimbangkan keluar, tanpa saran range
+  atau skor printing. Token dump juga ditekan dari alert tipe lain
+  di scan yang sama. Cooldown terpisah 60 menit (`DUMP_COOLDOWN_MIN`),
+  maks 2/scan (`DUMP_MAX_PER_SCAN`), prioritas kirim di atas sinyal
+  lain. Dump tidak melewati gate basah/slowrug (justru token
+  bermasalah yang harus diperingatkan).
+
+Semua tipe sinyal alert juga melewati **gate volume basah** (volume 30m pool
 ≥10% active TVL pool, `WET_VOL_TVL_30M_MIN_PCT`; lihat bawah) dan
 **filter anti-slow-rug** (lihat bawah),
-dan semua pesan menampilkan **skor 💸 printing** (lihat bawah) serta
+dan semua pesan sinyal menampilkan **skor 💸 printing** (lihat bawah) serta
 **📐 saran range fleksibel** yang sama dengan bot paper: lebar range
 dari volatilitas 30m pool × pengali per tipe (new/pump ×6, reversal
 ×5, curve ×14, flip ×6), dibatasi min/max persen per tipe dan plafon

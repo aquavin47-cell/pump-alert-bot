@@ -4,7 +4,9 @@
 // fee tetap tinggi) + 🎣 CURVE (pool matang sideways/range-bound,
 // fee tinggi, volatilitas rendah-sedang, panen fee osilasi) +
 // 🔄 BID-ASK FLIP (range 15-40% berosilasi, fee tinggi, volatilitas
-// sedang-tinggi tanpa tren satu arah, panen dua kaki). Semua pesan
+// sedang-tinggi tanpa tren satu arah, panen dua kaki) + 📉 DUMP
+// (peringatan volume besar harga jatuh sell dominan, BUKAN sinyal
+// beli; 🚀 pump hanya harga naik sehat buy ratio >50%). Semua pesan
 // menampilkan skor 💸 printing informatif (estimasi fee/jam untuk
 // modal acuan PRINT_MODAL_SOL); skor ini TIDAK mengubah kriteria
 // lolos alert mana pun.
@@ -79,6 +81,19 @@ const CFG = {
   pumpVol5mMin: numEnv("PUMP_VOL5M_MIN", 25_000), // dilonggarkan Mulyo dari $100rb
   pumpMinLiq: numEnv("PUMP_MIN_LIQ", 10_000),
   pumpMinTx: numEnv("PUMP_MIN_TX", 15),
+  // 🚀 arah pump sehat vs 📉 dump: volume besar saja tidak cukup.
+  pumpPrice5mMinPct: numEnv("PUMP_PRICE5M_MIN_PCT", 0, -100), // harga 5m harus di atas ini
+  pumpBuyRatioMin: numEnv("PUMP_BUY_RATIO_MIN", 50), // buy ratio harus di atas ini
+  pumpVolSpikeMin: numEnv("PUMP_VOL_SPIKE_MIN", 1), // vol5m pool vs rata-rata 5m dari vol30m
+  dumpVol5mMin: numEnv("DUMP_VOL5M_MIN", 25_000),
+  dumpMinLiq: numEnv("DUMP_MIN_LIQ", 10_000),
+  dumpMinTx: numEnv("DUMP_MIN_TX", 15),
+  dumpPrice5mMaxPct: numEnv("DUMP_PRICE5M_MAX_PCT", -8, -100), // harga 5m di/bawah ini
+  dumpPrice1hMaxPct: numEnv("DUMP_PRICE1H_MAX_PCT", -15, -100), // atau 1j di/bawah ini + 5m negatif
+  dumpBuyRatioMax: numEnv("DUMP_BUY_RATIO_MAX", 40), // buy ratio di/bawah ini = sell dominan
+  dumpLiqChange1hWarnPct: numEnv("DUMP_LIQ_CHANGE_1H_WARN_PCT", -10, -100),
+  dumpCooldownMs: numEnv("DUMP_COOLDOWN_MIN", 60) * 60_000,
+  dumpMaxPerScan: Math.floor(numEnv("DUMP_MAX_PER_SCAN", 2)),
   washAvgTxMax: numEnv("WASH_AVG_TX_MAX", 10_000), // vol/tx di atas ini = wash
   newPoolMaxAgeMin: numEnv("NEW_POOL_MAX_AGE_MIN", 60, 1),
   newPoolMinLiq: numEnv("NEW_POOL_MIN_LIQ", 5_000),
@@ -602,7 +617,39 @@ export async function fetchNewPoolTf30(candidates, nowMs, maxFetch, cacheMin, fe
 }
 
 // ------------------------------------------------------------------ filter
-export function pumpReject(c) {
+// Arah harga/volume bersama pump vs dump. Buy ratio dari Jupiter
+// (volume) bila ada, fallback hitungan buy/sell tx.
+export const buyRatioOf = (c) =>
+  c.buyRatio5m !== null && c.buyRatio5m !== undefined ? c.buyRatio5m
+  : c.buys !== null && c.buys !== undefined && c.sells !== null && c.sells !== undefined &&
+    c.buys + c.sells > 0 ? (c.buys / (c.buys + c.sells)) * 100 : null;
+export const price5mOf = (c) =>
+  c.priceChg5m !== null && c.priceChg5m !== undefined ? c.priceChg5m
+  : c.jup?.stats5m?.priceChange ?? null;
+export const price1hOf = (c) => c.jup?.stats1h?.priceChange ?? null;
+// 📉 Dump terdeteksi = alasan string; bukan dump = null. Syarat:
+// pool DLMM pair token/SOL, volume 5m besar, harga jatuh tajam
+// (5m, atau 1j tajam dengan 5m masih negatif), sell dominan.
+// Likuiditas menyusut bukan syarat (sering tidak terukur), hanya
+// ditampilkan di pesan bila ada.
+export function dumpDetect(c) {
+  if (!c.dlmm || c.token === SOL_MINT || pairReject(c.dlmm)) return null;
+  if (c.vol5m === null || c.vol5m === undefined || c.vol5m < CFG.dumpVol5mMin) return null;
+  const liq = c.dlmm.liq ?? c.liq;
+  if (liq === null || liq === undefined || liq < CFG.dumpMinLiq) return null;
+  if (c.tx === null || c.tx === undefined || c.tx < CFG.dumpMinTx) return null;
+  if (c.tx > 0 && c.vol5m / c.tx > CFG.washAvgTxMax) return null;
+  const p5 = price5mOf(c), p1 = price1hOf(c), buy = buyRatioOf(c);
+  if (p5 === null) return null;
+  const jatuh = p5 <= CFG.dumpPrice5mMaxPct ||
+    (p1 !== null && p1 <= CFG.dumpPrice1hMaxPct && p5 < 0);
+  if (!jatuh) return null;
+  if (buy === null || buy > CFG.dumpBuyRatioMax) return null;
+  return "dump: harga 5m " + fmtPct(p5) +
+    (p1 !== null ? " / 1j " + fmtPct(p1) : "") +
+    ", buy ratio 5m " + buy.toFixed(1) + "% (sell dominan), volume 5m " + fmtUsd(c.vol5m);
+}
+export function pumpReject(c, requireBuyRatio = false) {
   if (!c.dlmm) return "tidak punya pool DLMM";
   if (c.token === SOL_MINT) return "token adalah SOL";
   const pr = pairReject(c.dlmm);
@@ -621,6 +668,27 @@ export function pumpReject(c) {
     return "rata-rata " + fmtUsd(c.vol5m / c.tx) + "/tx (wash)";
   if (c.mintAuthority || c.freezeAuthority || c.authorityActive)
     return "mint/freeze authority aktif";
+  // Arah sehat: volume besar + harga turun/sell dominan itu dump/
+  // distribusi, bukan pump (perintah Mulyo bedain pump dan dump).
+  const dump = dumpDetect(c);
+  if (dump) return dump + " — bukan pump";
+  const p5 = price5mOf(c);
+  if (p5 === null) return "harga 5m tidak tersedia (arah pump tidak terverifikasi)";
+  if (p5 <= CFG.pumpPrice5mMinPct)
+    return "harga 5m " + fmtPct(p5) + " tidak naik sehat (bukan pump)";
+  const buy = buyRatioOf(c);
+  if (buy === null && requireBuyRatio)
+    return "buy ratio 5m tidak tersedia (arah pump tidak terverifikasi)";
+  if (buy !== null && buy <= CFG.pumpBuyRatioMin)
+    return "buy ratio 5m " + buy.toFixed(1) + "% <= " + CFG.pumpBuyRatioMin +
+      "% (sell dominan, bukan pump)";
+  // Volume naik: vol 5m pool di atas rata-rata 5m dari volume 30m
+  // pool yang sama, bila datanya ada.
+  const poolVol5 = c.dlmm.vol5m, vol30 = c.dlmm.tf30?.volume;
+  if (poolVol5 !== null && poolVol5 !== undefined && vol30 > 0 &&
+      poolVol5 * 6 / vol30 < CFG.pumpVolSpikeMin)
+    return "volume 5m pool tidak naik vs rata-rata 30m (spike " +
+      (poolVol5 * 6 / vol30).toFixed(2) + "x < " + CFG.pumpVolSpikeMin + "x)";
   const wet = wetReject(c.dlmm);
   if (wet) return wet;
   return null;
@@ -672,7 +740,7 @@ async function fetchJupiter(mint) {
     topHoldersPct: num(t.audit?.topHoldersPercentage),
     authorityActive: t.audit?.mintAuthorityDisabled === false ||
       t.audit?.freezeAuthorityDisabled === false,
-    stats1h: st(t.stats1h), stats6h: st(t.stats6h), stats24h: st(t.stats24h),
+    stats5m: st(t.stats5m), stats1h: st(t.stats1h), stats6h: st(t.stats6h), stats24h: st(t.stats24h),
   };
 }
 
@@ -1233,15 +1301,30 @@ function commonLines(c, nowMs, type) {
       (wetRatio !== null ? wetRatio.toFixed(1) + "%" : "?") +
       (CFG.wetVolTvl30MinPct > 0
         ? " (gate basah ≥" + CFG.wetVolTvl30MinPct + "%)" : " (gate basah mati)"),
-    flexRangeLine(type, c, { maxBins: CFG.rangeMaxBins,
-      volaMult: (FLEX_RANGE_DEFAULTS[type]?.volaMult || 6) * CFG.rangeVolaMultScale }),
-    printingLine(c, type),
+    ...(type === "dump" ? [] : [
+      flexRangeLine(type, c, { maxBins: CFG.rangeMaxBins,
+        volaMult: (FLEX_RANGE_DEFAULTS[type]?.volaMult || 6) * CFG.rangeVolaMultScale }),
+      printingLine(c, type)]),
     "Token: " + c.token,
     links(c),
   ].join("\n");
 }
 const pumpMessage = (c, nowMs) =>
-  "🚀 PUMP 5M DLMM — " + safeSymbol(c) + "\n" + commonLines(c, nowMs, "pump");
+  "🚀 PUMP 5M DLMM — " + safeSymbol(c) + "\n" +
+  "Harga 5m " + fmtPct(price5mOf(c)) + " · buy ratio 5m " +
+  (buyRatioOf(c)?.toFixed(1) ?? "?") + "% (naik sehat, bukan dump)\n" +
+  commonLines(c, nowMs, "pump");
+const dumpMessage = (c, nowMs) => {
+  const liqChg = c.jup?.stats1h?.liquidityChange ?? c.jup?.stats5m?.liquidityChange ?? null;
+  return "📉 DUMP DLMM — PERINGATAN " + safeSymbol(c) + "\n" +
+    "Harga 5m " + fmtPct(price5mOf(c)) + " / 1j " + fmtPct(price1hOf(c)) +
+    " · buy ratio 5m " + (buyRatioOf(c)?.toFixed(1) ?? "?") + "% (sell dominan)" +
+    (liqChg !== null ? " · likuiditas 1j " + fmtPct(liqChg) +
+      (liqChg <= CFG.dumpLiqChange1hWarnPct ? " (menyusut)" : "") : "") + "\n" +
+    commonLines(c, nowMs, "dump") +
+    "\n⚠️ Ini peringatan dump/distribusi, BUKAN sinyal beli: jangan entry, " +
+    "pertimbangkan keluar/kurangi posisi di token ini.";
+};
 const newPoolMessage = (c, nowMs) =>
   "🆕 NEW POOL DLMM — " + safeSymbol(c) + "\n" + commonLines(c, nowMs, "new");
 const reversalMessage = (c, nowMs) =>
@@ -1423,7 +1506,7 @@ async function runTick(dryRun) {
     for (const c of newPoolCandidates) c.dlmm = dlmmByToken.get(c.token) || c;
     const uniq = [...byToken.values()];
 
-    const alerts = [], rejected = { pump: {}, newPool: {}, reversal: {}, curve: {}, flip: {} };
+    const alerts = [], rejected = { pump: {}, newPool: {}, reversal: {}, curve: {}, flip: {}, dump: {} };
     const bump = (bag, reason) => { const k = reason.replace(/[0-9][0-9.,]*/g, "N"); bag[k] = (bag[k] || 0) + 1; };
     // Tahap 1: filter dasar per tipe. Reversal tahap 1 tanpa buy ratio
     // (butuh Jupiter), dinilai penuh setelah enrich.
@@ -1432,6 +1515,12 @@ async function runTick(dryRun) {
       const pr = pumpReject(c);
       if (!pr) pumpPass.push(c); else bump(rejected.pump, pr);
     }
+    // 📉 Kandidat dump tahap 1: volume besar + harga jatuh; buy ratio
+    // final sesudah enrich Jupiter (sell dominan wajib terukur).
+    const dumpPre = uniq.filter((c) => c.dlmm && !pairReject(c.dlmm) &&
+      c.vol5m !== null && c.vol5m >= CFG.dumpVol5mMin &&
+      price5mOf(c) !== null && price5mOf(c) < 0)
+      .sort((a, b) => (b.vol5m ?? 0) - (a.vol5m ?? 0));
     const seenNewPool = new Set();
     const newPreWet = [];
     for (const c of newPoolCandidates) {
@@ -1531,7 +1620,7 @@ async function runTick(dryRun) {
     // jatah reversal/curve/flip (reversal tanpa buy ratio = ditolak,
     // curve/flip tanpa bots/buy-ratio = lolos tanpa cek itu).
     const enrichTokens = [...new Map(
-      [...pumpPass.slice(0, 12), ...newPass.slice(0, 8), ...revPre.slice(0, 8),
+      [...pumpPass.slice(0, 12), ...dumpPre.slice(0, 6), ...newPass.slice(0, 8), ...revPre.slice(0, 8),
         ...curvePreDedup.slice(0, 6), ...flipPreDedup.slice(0, 6)]
         .map((c) => [c.token, c])).values()];
     let jupOk = 0;
@@ -1570,12 +1659,24 @@ async function runTick(dryRun) {
     };
     // Tahap 2 pump/new dinilai ulang penuh: data Jupiter (authority)
     // baru ada sesudah enrich.
+    // 📉 Dump dinilai dulu: token dump tidak boleh alert tipe lain
+    // scan yang sama (jangan entry ke token yang sedang didistribusi).
+    const dumpTokens = new Set();
+    for (const c of dumpPre) {
+      const dr = dumpDetect(c);
+      if (!dr) { bump(rejected.dump, "volume besar harga turun tapi bukan dump terkonfirmasi"); continue; }
+      if (dumpTokens.has(c.token)) continue;
+      dumpTokens.add(c.token);
+      alerts.push({ type: "dump", c, text: dumpMessage(c, nowMs) });
+    }
     for (const c of pumpPass) {
-      const sr = pumpReject(c) || slowrugOf(c);
+      if (dumpTokens.has(c.token)) { bump(rejected.pump, "dump terdeteksi, bukan pump"); continue; }
+      const sr = pumpReject(c, true) || slowrugOf(c);
       if (sr) bump(rejected.pump, sr);
       else alerts.push({ type: "pump", c, text: pumpMessage(c, nowMs) });
     }
     for (const c of newPass) {
+      if (dumpTokens.has(c.token)) { bump(rejected.newPool, "dump terdeteksi"); continue; }
       const sr = newPoolReject(c, nowMs) || slowrugOf(c, c.pool);
       if (sr) bump(rejected.newPool, sr);
       else alerts.push({ type: "new", c, text: newPoolMessage(c, nowMs) });
@@ -1644,11 +1745,11 @@ async function runTick(dryRun) {
     for (const c of uniq)
       if (!c.dlmm && c.vol5m !== null && c.vol5m >= CFG.pumpVol5mMin)
         bump(rejected.pump, "tidak punya pool DLMM");
-    const sortKey = (a) => a.c.vol5m ?? (a.type === "curve" || a.type === "flip" ? 20_000 : 0);
+    const sortKey = (a) => (a.type === "dump" ? 1e12 : 0) + (a.c.vol5m ?? (a.type === "curve" || a.type === "flip" ? 20_000 : 0));
     alerts.sort((a, b) => sortKey(b) - sortKey(a));
 
     let sent = 0, gagalKirim = 0, skippedCooldown = 0,
-      sentReversal = 0, sentCurve = 0, sentFlip = 0;
+      sentReversal = 0, sentCurve = 0, sentFlip = 0, sentDump = 0;
     for (const a of alerts) {
       if (sent >= CFG.maxPerScan) break;
       // Telegram sedang gagal (token/chat/429): jangan coba semua
@@ -1657,10 +1758,12 @@ async function runTick(dryRun) {
       if (a.type === "reversal" && sentReversal >= CFG.revMaxPerScan) continue;
       if (a.type === "curve" && sentCurve >= CFG.curveMaxPerScan) continue;
       if (a.type === "flip" && sentFlip >= CFG.flipMaxPerScan) continue;
+      if (a.type === "dump" && sentDump >= CFG.dumpMaxPerScan) continue;
       const key = a.type + ":" + (a.type === "new" ? a.c.pool : a.c.token);
       const cooldown = a.type === "reversal" ? CFG.revCooldownMs
         : a.type === "curve" ? CFG.curveCooldownMs
-        : a.type === "flip" ? CFG.flipCooldownMs : CFG.cooldownMs;
+        : a.type === "flip" ? CFG.flipCooldownMs
+        : a.type === "dump" ? CFG.dumpCooldownMs : CFG.cooldownMs;
       if (state.alerted[key] && nowMs - state.alerted[key] < cooldown) { skippedCooldown++; continue; }
       if (dryRun) {
         // Dry-run TIDAK menulis cooldown: alert yang sama harus tetap
@@ -1689,11 +1792,12 @@ async function runTick(dryRun) {
       if (a.type === "reversal") sentReversal++;
       if (a.type === "curve") sentCurve++;
       if (a.type === "flip") sentFlip++;
+      if (a.type === "dump") sentDump++;
     }
     // Bersihkan cooldown lama.
     for (const k of Object.keys(state.alerted))
       if (nowMs - state.alerted[k] >
-          Math.max(CFG.cooldownMs, CFG.revCooldownMs, CFG.curveCooldownMs, CFG.flipCooldownMs) * 4)
+          Math.max(CFG.cooldownMs, CFG.revCooldownMs, CFG.curveCooldownMs, CFG.flipCooldownMs, CFG.dumpCooldownMs) * 4)
         delete state.alerted[k];
     saveState(state);
 
@@ -1705,6 +1809,7 @@ async function runTick(dryRun) {
       lolosReversal: alerts.filter((a) => a.type === "reversal").length,
       lolosCurve: alerts.filter((a) => a.type === "curve").length,
       lolosFlip: alerts.filter((a) => a.type === "flip").length,
+      lolosDump: alerts.filter((a) => a.type === "dump").length,
       slowrugDitolak, reversalTerdekat, curveTerdekat, flipTerdekat,
       poolRiwayat: Object.keys(state.history || {}).length,
       terkirim: sent, gagalKirim, skipCooldown: skippedCooldown, rejected,
@@ -1794,6 +1899,7 @@ else if (cmd === "--test" || cmd === "test") {
   const tokSide = { mint: "TokenMint1111111111111111111111111111111111", symbol: "TOK", tags: [] };
   const usdcSide = { mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", symbol: "USDC", tags: ["stable"] };
   const base = { vol5m: 150_000, liq: 50_000, tx: 100, poolType: "dlmm",
+    priceChg5m: 6, buys: 70, sells: 30, buyRatio5m: 65,
     pairX: tokSide, pairY: solSide,
     activeTvl: 40_000, tf30: { volume: 8_000 }, // gate basah 20%
     dlmm: { feeActiveTvlPct: 0.01, binStep: 20, pairX: tokSide, pairY: solSide,
@@ -1809,6 +1915,20 @@ else if (cmd === "--test" || cmd === "test") {
   eq("pump lolos", pumpReject(base), null);
   eq("pump vol kurang", pumpReject({ ...base, vol5m: 24_999 }) !== null, true);
   eq("pump wash", pumpReject({ ...base, tx: 10 }) !== null, true);
+  // 🚀 vs 📉: volume besar harga jatuh sell dominan = dump, bukan pump.
+  const dumpBase = { ...base, priceChg5m: -18, buys: 20, sells: 80, buyRatio5m: 25,
+    jup: { stats1h: { priceChange: -30, liquidityChange: -20 } } };
+  eq("dump terdeteksi", dumpDetect(dumpBase) !== null, true);
+  eq("dump tidak jadi pump", pumpReject(dumpBase) !== null, true);
+  eq("pump sehat bukan dump", dumpDetect(base), null);
+  eq("pump harga turun ditolak", pumpReject({ ...base, priceChg5m: -3 }) !== null, true);
+  eq("pump sell dominan ditolak", pumpReject({ ...base, buyRatio5m: 35 }) !== null, true);
+  eq("pump buy ratio hilang tahap2 ditolak",
+    pumpReject({ ...base, buyRatio5m: null, buys: null, sells: null }, true) !== null, true);
+  eq("dump 1j tajam 5m negatif terdeteksi", dumpDetect({ ...base, priceChg5m: -2,
+    buyRatio5m: 30, jup: { stats1h: { priceChange: -25 } } }) !== null, true);
+  eq("turun kecil buy kuat bukan dump", dumpDetect({ ...base, priceChg5m: -10,
+    buyRatio5m: 70 }), null);
   eq("new lolos", newPoolReject(base, Date.now()), null);
   eq("new tua", newPoolReject({ ...base, createdAtMs: Date.now() - 61 * 60000 }, Date.now()) !== null, true);
   eq("new liq kurang", newPoolReject({ ...base, liq: 4_999 }, Date.now()) !== null, true);
