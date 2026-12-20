@@ -88,37 +88,60 @@ jenis berlabel jelas (enam sinyal + satu peringatan dump):
   jebol tetap membuat posisi nyangkut token, dan varian flip yang
   pernah diuji untuk Meridian belum terbukti edge-nya setelah biaya.
 
-- **🟢 MIGRASI KUAT — SKOR n/100** — token pump.fun yang **sudah
-  graduated/migrated** (Jupiter `launchpad`/`graduatedPool`/
-  `bondingCurve` + pool DexScreener, sama seperti analisis tempel
-  CA), **narasi kuat** (skor narasi ≥ `MIGRASI_NARRATIVE_MIN`,
-  default 70; penilaian kata kunci meta + bukti angka yang sama
-  dengan analisis CA, bukan sentimen X sungguhan), dan lolos semua
-  filter kita: gate fees A + TVL B, anti-slow-rug, pool DLMM
-  pair token/SOL, gate volume basah, volume 5m ≥ `MIGRASI_VOL5M_MIN`
-  (default $5rb), likuiditas pool ≥$10rb, tx 5m ≥10, harga 5m
-  tidak jatuh (< `MIGRASI_PRICE5M_MIN_PCT` ditolak), **buy ratio
-  5m >50%** wajib terukur, authority aktif ditolak. Token dump
-  ditekan dari alert ini, dan token yang lolos migrasi kuat tidak
-  alert tipe entry lain di scan yang sama. Kandidat dari scan yang
-  sudah ada; enrich narasi/migrasi (Jupiter asset + DexScreener,
-  cache `MIGRASI_CACHE_MIN` menit) hanya untuk kandidat lolos
-  tahap awal, maks `MIGRASI_ENRICH_MAX` (default 8) per scan.
-  Cooldown terpisah 120 menit, maks 2/scan.
-  **Skor total 0–100 di judul/baris pertama pesan**, ambang lolos
-  `MIGRASI_SCORE_MIN` (default 70), gabungan: narasi 25 + migrasi
-  15 + gate fees/TVL 20 + volume basah 10 + printing 10 +
-  slowrug/organic 10 + buy ratio 10. Rincian komponen ditampilkan
-  di pesan. Detail lengkapnya: CA, nama/simbol, narasi + kata
-  kunci + alasan skor narasi, status migrasi + pool/dex tujuan,
-  mcap, harga 5m/1j/24j, volume 5m/30m/24j, buy ratio,
-  likuiditas, holders + perubahan 24j, top holder, dev, bots,
-  organic, authority, gate fees A angka vs minimum, TVL total B
-  vs batas + jumlah pool Meteora, slowrug, rasio gate basah,
-  printing, pool DLMM terbaik (alamat, bin_step, TVL aktif,
-  fee), 📐 range fleksibel saran bid-ask, skor + rincian, dan
-  kesimpulan. Ini **saringan kuat, bukan jaminan/saran beli
-  pasti**.
+- **🟢 MIGRASI KUAT DEGEN — SKOR n/100** — alert **degen spot,
+  bukan DLMM** (koreksi Mulyo 20 Des 2026): tidak wajib pool DLMM
+  token/SOL, tidak ada gate basah/printing/range LP. Token pump.fun
+  yang **sudah graduated/migrated** (Jupiter `launchpad`/
+  `graduatedPool`/`bondingCurve` + pool DexScreener), **narasi
+  kuat** (skor narasi ≥ `MIGRASI_NARRATIVE_MIN`, default 70; kata
+  kunci meta + bukti angka, bukan sentimen X sungguhan), gate fees
+  A + TVL B, anti-slow-rug, authority mati, harga tidak dump.
+  Token dump ditekan; token lolos tidak alert tipe entry lain scan
+  yang sama. Cooldown 120 menit, maks 2/scan.
+  Ambang default (penilaian Ember, semua bisa diubah env/config):
+mcap $50rb–$5jt, vol 5m ≥$5rb, vol 1j ≥$25rb, tx 5m ≥20,
+likuiditas DEX pool terbaik ≥$20rb **dan 3–60% dari mcap** (band
+sehat: di bawah 3% slippage/rug risk, di atas 60% data/mcap
+janggal), likuiditas tidak menyusut (1j ≥−10%, 24j ≥−25%),
+buy ratio 5m >50% dan ≤80%, harga 5m ≥−5%, harga 1j ≥−20%,
+holders ≥500 dan perubahan 24j ≥−2%, top holder ≤35%, dev ≤3%,
+bots ≤25%, organic score ≥55, sniper ≤30 (atau ≤10% supply) bila
+terukur. **Anti-wash ketat**: volume organik Jupiter ≥20% dari
+total volume 24j, bots ≤25%, rata-rata ≤$2.500/tx, unique trader
+5m ≥15 bila tersedia, buy/sell tidak artifisial (buy ratio ≤80%,
+rata-rata ukuran buy vs sell tidak timpang >3x), organic ≥55.
+Token wash ditolak walau narasi/migrasi kuat; bukti anti-wash
+(volume organik %, bots %, rata-rata $/tx) ditampilkan di pesan.
+Jujur: deteksi wash dari API agregat (Jupiter/DexScreener/Gecko/
+GMGN) adalah deteksi permukaan — **tidak bisa menjamin 100%
+bersih** dari wash trading. Sniper: API publik yang dipakai
+(Jupiter/DexScreener) tidak memberi jumlah sniper; field GMGN rank
+dipakai bila ada. Bila tidak terukur, pesan menyatakannya dan
+proxy-nya konsentrasi top holder + bots — tidak dikarang.
+Discovery: scan yang sudah ada (GMGN rank bila key ada,
+GeckoTerminal trending, Meteora DLMM — token hasil scan DLMM tetap
+boleh dinilai, pool DLMM bukan syarat) **+ DexScreener
+token-boosts latest/top tanpa key** (maks `MIGRASI_DISCOVERY_MAX`
+token baru/scan; boost = promosi berbayar, bukan bukti sehat,
+semua tetap screening penuh). Enrich Jupiter asset + DexScreener
+pairs maks `MIGRASI_ENRICH_MAX` (default 12) kandidat/scan, cache
+`MIGRASI_CACHE_MIN` menit. Log mencatat sumber discovery dan
+berapa token sudah migrasi yang tersaring (`migrasiTersaring`).
+  **Skor total 0–100 di judul pesan**, ambang `MIGRASI_SCORE_MIN`
+  (default 70) = narasi 20 + migrasi 10 + gate fees/TVL 15 +
+  momentum/volume 15 + likuiditas 15 + holder/dev/top/bot/sniper
+  15 + anti-wash/organic 10. Detail lengkap: CA, narasi + kata
+  kunci + alasan, migrasi + tujuan + sumber discovery, mcap +
+  band, harga 5m/1j/24j, volume 5m/1j/24j, buy ratio + tx
+  buy/sell + unique trader, likuiditas DEX terbaik + % mcap +
+  band sehat + perubahan 1j/24j + pool terbaik, holders +
+  perubahan, top/dev/bots/sniper/organic/authority, bukti
+  anti-wash, gate fees A vs minimum, TVL B vs batas, slowrug,
+  saran degen spot (entry bertahap, ukuran kecil maks
+  `MIGRASI_POSITION_SOL` default 0,1 SOL, TP saran
+  `MIGRASI_TP_PCT` +40% bertahap, SL `MIGRASI_SL_PCT` −20%),
+  skor + rincian, kesimpulan. Ini **saringan sehat, bukan
+  jaminan** — token degen bisa nol/rug walau lolos.
 
 - **📉 DUMP DLMM — PERINGATAN** — token ber-pool DLMM pair token/SOL
   dengan volume 5m ≥$25rb (`DUMP_VOL5M_MIN`), likuiditas pool ≥$10rb,
@@ -139,7 +162,7 @@ Semua tipe sinyal alert juga melewati **gate volume basah** (volume 30m pool
 **filter anti-slow-rug** (lihat bawah),
 dan semua pesan sinyal menampilkan **skor 💸 printing** (lihat bawah) serta
 **📐 saran range fleksibel** yang sama dengan bot paper: lebar range
-dari volatilitas 30m pool × pengali per tipe (new/pump/migrasi ×6, reversal
+dari volatilitas 30m pool × pengali per tipe (new/pump ×6, reversal
 ×5, curve ×14, flip ×6), dibatasi min/max persen per tipe dan plafon
 `RANGE_MAX_BINS` (default 69 bin) memakai `bin_step` pool; arah per
 strategi (bid di bawah, curve simetris, flip dua tahap). Saran ini
