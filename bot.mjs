@@ -195,6 +195,10 @@ const CFG = {
   // 💧 gate volume basah (semua tipe): volume 30m pool minimal
   // sekian persen dari active TVL pool; 0 = mati.
   wetVolTvl30MinPct: numEnv("WET_VOL_TVL_30M_MIN_PCT", 10),
+  // 🆕 fetch data 30m per alamat khusus kandidat new pool yang lolos
+  // filter lain tapi belum ada di daftar trending 30m.
+  newTf30FetchMax: Math.floor(numEnv("NEW_TF30_FETCH_MAX", 8)),
+  newTf30CacheMin: numEnv("NEW_TF30_CACHE_MIN", 5),
 };
 
 // Pair SOL saja (perintah Mulyo): satu sisi wrapped SOL, sisi lain
@@ -232,7 +236,11 @@ export function pairReject(pool) {
 // Data 30m/active TVL tidak tersedia = DITOLAK (fail-closed),
 // konsisten dengan curve/flip yang menolak tanpa data 30m; pool di
 // luar daftar trending 30m (volume 30m <$100 atau di luar 200 pool
-// teratas) praktis memang kering. WET_VOL_TVL_30M_MIN_PCT=0 mematikan.
+// teratas) praktis memang kering. Khusus kandidat new pool yang
+// lolos filter lain, data 30m diambil per alamat pool
+// (fetchNewPoolTf30) supaya pool sangat baru tidak mati hanya
+// karena belum masuk daftar trending. WET_VOL_TVL_30M_MIN_PCT=0
+// mematikan gate (dan fetch per alamatnya).
 export function wetRatioPct(pool) {
   const vol30 = pool?.tf30?.volume, activeTvl = pool?.activeTvl;
   if (vol30 === null || vol30 === undefined ||
@@ -521,6 +529,78 @@ async function fetchMeteoraDlmm(kind, nowMs, timeframe = "5m") {
     .filter((c) => c.token && c.poolType === "dlmm" && !c.blacklisted);
 }
 
+// 🆕 Data 30m per alamat untuk kandidat new pool: pool sangat baru
+// jarang masuk daftar trending 30m (volume 30m <$100 / di luar 200
+// teratas), sehingga gate basah menolaknya hanya karena data tidak
+// tersedia. Endpoint terprobe live 20 Des 2026: filter_by
+// pool_address in [addr,...] + timeframe=30m mengembalikan volume
+// 30m asli per pool (bukan proxy), bisa batch satu request.
+// Hanya kandidat new yang lolos filter lain dan belum punya tf30;
+// jumlah alamat dibatasi per tick, hasil di-cache di memori, error/
+// 429 = kandidat itu tetap tanpa tf30 (fail-closed di gate basah),
+// tipe lain tidak terpengaruh.
+const newTf30Cache = new Map(); // pool -> {atMs, tf30, activeTvl}
+const POOL_ADDR_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+export async function fetchNewPoolTf30(candidates, nowMs, maxFetch, cacheMin, fetcher = fetchJson) {
+  const need = candidates.filter((c) =>
+    c && POOL_ADDR_RE.test(c.pool || "") &&
+    (c.tf30?.volume === null || c.tf30?.volume === undefined));
+  if (!need.length) return { status: "tidak-perlu", fetched: 0, cacheHits: 0 };
+  let cacheHits = 0;
+  const toFetch = [];
+  for (const c of need) {
+    const hit = newTf30Cache.get(c.pool);
+    if (hit && cacheMin > 0 && nowMs - hit.atMs < cacheMin * 60000) {
+      c.tf30 = hit.tf30;
+      if ((c.activeTvl === null || c.activeTvl === undefined || c.activeTvl <= 0) && hit.activeTvl > 0)
+        c.activeTvl = hit.activeTvl;
+      cacheHits++;
+    } else toFetch.push(c);
+  }
+  const batch = toFetch.slice(0, Math.max(0, Math.floor(maxFetch)));
+  if (!batch.length)
+    return { status: cacheHits ? "cache" : "batas-fetch", fetched: 0, cacheHits };
+  const filters = "pool_type=dlmm&&pool_address in [" +
+    batch.map((c) => c.pool).join(",") + "]";
+  const url = "https://pool-discovery-api.datapi.meteora.ag/pools?page_size=" +
+    batch.length + "&timeframe=30m&category=trending&filter_by=" +
+    encodeURIComponent(filters);
+  let data;
+  try { data = await fetcher(url, {}, 15000); }
+  catch (e) {
+    // 429/error: jangan retry tick ini, kandidat batch tetap
+    // fail-closed; kandidat lain/tipe lain jalan terus.
+    return { status: "gagal:" + String(e?.message || e).slice(0, 120),
+      fetched: 0, cacheHits };
+  }
+  const byPool = new Map();
+  for (const raw of (Array.isArray(data?.data) ? data.data : [])) {
+    if (!raw || typeof raw !== "object") continue;
+    const p = meteoraPool(raw);
+    if (p.pool && p.poolType === "dlmm" && !p.blacklisted) byPool.set(p.pool, p);
+  }
+  let fetched = 0;
+  for (const c of batch) {
+    const p = byPool.get(c.pool);
+    if (!p) continue; // tidak ketemu = tetap tanpa tf30, fail-closed
+    c.tf30 = {
+      feeActiveTvlPct: p.feeActiveTvlPct, volatility: p.volatility,
+      priceChgPct: p.priceChg5m, volume: p.vol5m,
+      volumeTvlRatioPct: p.volumeTvlRatioPct, swapCount: p.tx,
+      source: "per-alamat",
+    };
+    if ((c.activeTvl === null || c.activeTvl === undefined || c.activeTvl <= 0) && p.activeTvl > 0)
+      c.activeTvl = p.activeTvl;
+    newTf30Cache.set(c.pool, { atMs: nowMs, tf30: c.tf30, activeTvl: p.activeTvl });
+    fetched++;
+  }
+  if (newTf30Cache.size > 200) // buang entri tertua
+    for (const k of [...newTf30Cache.keys()].slice(0, newTf30Cache.size - 200))
+      newTf30Cache.delete(k);
+  return { status: "ok", fetched, cacheHits, diminta: batch.length,
+    dilewatiBatas: toFetch.length - batch.length };
+}
+
 // ------------------------------------------------------------------ filter
 export function pumpReject(c) {
   if (!c.dlmm) return "tidak punya pool DLMM";
@@ -545,7 +625,7 @@ export function pumpReject(c) {
   if (wet) return wet;
   return null;
 }
-export function newPoolReject(c, nowMs) {
+export function newPoolReject(c, nowMs, skipWet = false) {
   if (c.poolType !== "dlmm") return "bukan pool DLMM";
   if (c.token === SOL_MINT) return "token adalah SOL";
   const pr = pairReject(c);
@@ -560,8 +640,10 @@ export function newPoolReject(c, nowMs) {
     return "tx 5m " + (c.tx ?? "?") + " < " + CFG.newPoolMinTx5m;
   if (c.mintAuthority || c.freezeAuthority || c.authorityActive)
     return "mint/freeze authority aktif";
-  const wet = wetReject(c);
-  if (wet) return wet;
+  if (!skipWet) {
+    const wet = wetReject(c);
+    if (wet) return wet;
+  }
   return null;
 }
 
@@ -1351,9 +1433,27 @@ async function runTick(dryRun) {
       if (!pr) pumpPass.push(c); else bump(rejected.pump, pr);
     }
     const seenNewPool = new Set();
+    const newPreWet = [];
     for (const c of newPoolCandidates) {
       if (seenNewPool.has(c.pool)) continue;
       seenNewPool.add(c.pool);
+      const nr = newPoolReject(c, nowMs, true);
+      if (!nr) newPreWet.push(c); else bump(rejected.newPool, nr);
+    }
+    // 🆕 Kandidat new lolos filter lain tapi belum punya data 30m:
+    // ambil per alamat (batch, terbatas, cache) sebelum gate basah.
+    if (CFG.wetVolTvl30MinPct > 0) {
+      const needTf30 = newPreWet
+        .filter((c) => c.tf30?.volume === null || c.tf30?.volume === undefined)
+        .sort((a, b) => (b.liq ?? 0) - (a.liq ?? 0));
+      if (needTf30.length) {
+        const r = await fetchNewPoolTf30(needTf30, nowMs,
+          CFG.newTf30FetchMax, CFG.newTf30CacheMin);
+        sources.newPoolTf30 = r.status + " fetched=" + r.fetched +
+          " cache=" + r.cacheHits + " perlu=" + needTf30.length;
+      }
+    }
+    for (const c of newPreWet) {
       const nr = newPoolReject(c, nowMs);
       if (!nr) newPass.push(c); else bump(rejected.newPool, nr);
     }
@@ -1916,6 +2016,44 @@ else if (cmd === "--test" || cmd === "test") {
     dlmm: { ...curveBase.dlmm, tf30: { ...curveBase.dlmm.tf30, volume: 100 } } }, nowT) !== null, true);
   eq("wet flip kering ditolak", flipReject({ ...flipBase,
     dlmm: { ...flipBase.dlmm, tf30: { ...flipBase.dlmm.tf30, volume: 100 } } }, nowT, []) !== null, true);
+  // 🆕 fetch 30m per alamat: batch terbatas, cache, fail-closed.
+  eq("new skipWet lolos tanpa tf30",
+    newPoolReject({ ...base, tf30: null }, nowT, true), null);
+  const fakeAddr = (i) => "1".repeat(31) + String(i + 2);
+  const fakePoolRaw = (addr, vol) => ({
+    pool_address: addr, pool_type: "dlmm", name: "FAKE-SOL",
+    token_x: { address: fakeAddr(50), symbol: "FAKE", tags: [] },
+    token_y: { address: SOL_MINT, symbol: "SOL", tags: [], price: 60 },
+    volume: vol, tvl: 20000, active_tvl: 10000, fee_active_tvl_ratio: 0.2,
+    swap_count: 40, pool_created_at: nowT - 600000,
+    dlmm_params: { bin_step: 80 },
+  });
+  let fakeCalls = 0, fakeUrl = "";
+  const fakeFetcher = async (url) => {
+    fakeCalls++; fakeUrl = url;
+    return { data: [fakePoolRaw(fakeAddr(0), 5000)] };
+  };
+  const candA = { pool: fakeAddr(0), tf30: null, activeTvl: 10000, liq: 20000 };
+  const candB = { pool: fakeAddr(1), tf30: null, activeTvl: 10000, liq: 20000 };
+  const rFetch = await fetchNewPoolTf30([candA, candB], nowT, 1, 5, fakeFetcher);
+  eq("new tf30 fetch batch kena batas", rFetch.diminta, 1);
+  eq("new tf30 volume per alamat", candA.tf30?.volume, 5000);
+  eq("new tf30 sumber per-alamat", candA.tf30?.source, "per-alamat");
+  eq("new tf30 di luar batas tetap kosong", candB.tf30, null);
+  eq("new tf30 url timeframe 30m", fakeUrl.includes("timeframe=30m"), true);
+  const candA2 = { pool: fakeAddr(0), tf30: null, activeTvl: null, liq: 20000 };
+  const rCache = await fetchNewPoolTf30([candA2], nowT + 60000, 8, 5, fakeFetcher);
+  eq("new tf30 cache hit tanpa fetch", rCache.cacheHits, 1);
+  eq("new tf30 cache tidak panggil API", fakeCalls, 1);
+  eq("new tf30 cache volume", candA2.tf30?.volume, 5000);
+  const candC = { pool: fakeAddr(2), tf30: null, activeTvl: 10000, liq: 20000 };
+  const rErr = await fetchNewPoolTf30([candC], nowT, 8, 5,
+    async () => { const e = new Error("HTTP 429"); e.status = 429; throw e; });
+  eq("new tf30 429 fail-closed", candC.tf30, null);
+  eq("new tf30 429 status gagal", rErr.status.startsWith("gagal:"), true);
+  const candBad = { pool: "bukan-alamat!!", tf30: null, activeTvl: 1, liq: 1 };
+  const rBad = await fetchNewPoolTf30([candBad], nowT, 8, 5, fakeFetcher);
+  eq("new tf30 alamat liar tidak difetch", rBad.status, "tidak-perlu");
   console.log("self-test: " + pass + " lolos, " + fail + " gagal");
   if (fail) process.exit(1);
 } else {

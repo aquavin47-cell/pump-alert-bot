@@ -245,9 +245,19 @@ ditampilkan di semua pesan alert (baris 💧).
 **Data 30m tidak tersedia = ditolak** (fail-closed), konsisten dengan
 curve/flip yang sudah menolak kandidat tanpa data 30m. Pool yang
 tidak masuk daftar trending 30m Meteora (volume 30m di bawah $100
-atau di luar 200 pool teratas) praktis memang kering; konsekuensinya
-new pool yang sangat baru/sepi bisa tertolak gate ini walau lolos
-syarat new-pool lain. Penolakan tercatat di log scan dengan alasan
+atau di luar 200 pool teratas) praktis memang kering. Khusus
+kandidat 🆕 new pool yang lolos filter lain tapi belum punya data
+30m, bot mengambil data 30m **per alamat pool** (Meteora
+`filter_by=pool_address in [...]` + `timeframe=30m`, terprobe live
+20 Des 2026 — volume 30m asli, bukan proxy/ekstrapolasi), batch
+satu request maksimal `NEW_TF30_FETCH_MAX` alamat per tick (default
+8, likuiditas terbesar dulu), hasil di-cache di memori
+`NEW_TF30_CACHE_MIN` menit (default 5). Error/429 fetch itu =
+kandidat batch tersebut tetap ditolak gate basah (fail-closed),
+tipe lain tidak terpengaruh; statusnya tercatat di log scan sebagai
+`sources.newPoolTf30`. Gate basahnya sendiri tidak dilonggarkan:
+pool new tetap harus volume 30m ≥10% active TVL. Penolakan
+tercatat di log scan dengan alasan
 `volume 30m/active TVL ... (pool kering, gate basah)` atau
 `data volume 30m/active TVL tidak tersedia (gate basah)`.
 
@@ -338,7 +348,8 @@ Setelan printing: `PRINT_MODAL_SOL` (1), `PRINT_SOL_PRICE_USD`
 `PRINT_ACTIVE_SWEET_MIN` (5000), `PRINT_ACTIVE_SWEET_MAX` (20000),
 `PRINT_ACTIVE_REMAH_MIN` (100000).
 
-Setelan gate basah: `WET_VOL_TVL_30M_MIN_PCT` (10, 0 = mati).
+Setelan gate basah: `WET_VOL_TVL_30M_MIN_PCT` (10, 0 = mati),
+`NEW_TF30_FETCH_MAX` (8 alamat/tick), `NEW_TF30_CACHE_MIN` (5).
 
 Setelan slow rug: `SLOWRUG_ENABLED` (1), `SLOWRUG_MIN_SIGNALS` (2),
 `SLOWRUG_ORGANIC_MIN` (40), `SLOWRUG_BOTS_MAX` (35),
