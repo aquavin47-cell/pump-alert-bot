@@ -280,6 +280,39 @@ tercatat di log scan dengan alasan
 `volume 30m/active TVL ... (pool kering, gate basah)` atau
 `data volume 30m/active TVL tidak tersedia (gate basah)`.
 
+## Gate fees/TVL 🧾 (filter Mulyo 20 Des 2026)
+
+Berlaku untuk **semua sinyal entry** (new, pump, ♻️ reversal, 🎣 curve,
+🔄 flip; 📉 dump peringatan tidak digate). Selama dua filter utama ini
+lolos dan ada volume, tabrak:
+
+- **A. Total fees ≥ 1 SOL per $10rb mcap** — mcap $100rb berarti total
+  fees minimal 10 SOL, mcap $1jt minimal 100 SOL.
+- **B. Total TVL pool Meteora < 10% mcap** — mcap $100rb berarti total
+  TVL gabungan semua pool Meteora token itu di bawah $10rb, mcap $1jt
+  di bawah $100rb. Gabungan semua pool, bukan satu pool saja.
+- **C. Rata-rata harga beli top10 holder: tidak diterapkan.** Datanya
+  tidak tersedia di API publik yang dipakai (Jupiter audit hanya
+  persen top holder, tanpa harga beli rata-rata).
+
+Sumber data (terprobe live 20 Des 2026): `dlmm.datapi.meteora.ag` dan
+`damm-v2.datapi.meteora.ag` endpoint `/pools?query=<mint>` mengembalikan
+semua pool DLMM + DAMM v2 token itu dengan `tvl` dan
+`cumulative_metrics.fees` (fee kumulatif seumur pool, USD); keduanya
+dijumlahkan (pool blacklist dan pool token lain yang ikut cocok query
+tidak dihitung), fee USD dikonversi ke SOL memakai harga SOL data
+pool. **Proxy yang harus disadari: A memakai fee kumulatif pool
+Meteora saja, bukan total fees token di semua venue** (fee pump.fun/
+Raydium tidak termasuk; field `fees` Jupiter satuannya tidak jelas dan
+API pump.fun mati), jadi A lebih ketat dari total fees asli. Token
+dengan lebih dari 400 pool Meteora (4 halaman × 100) ditolak karena
+total TVL-nya belum pasti. Data/mcap/harga SOL tidak tersedia atau
+fetch gagal = **ditolak** (fail-closed). Hanya kandidat yang lolos
+filter tahap 1 yang diambil datanya (cache memori 10 menit), statusnya
+di log sebagai `sources.feesGate` dan penolakan terhitung
+`feesGateDitolak`. Pesan alert menampilkan baris 🧾: total fees SOL vs
+minimum, total TVL Meteora vs batas 10% mcap, jumlah pool.
+
 ## Filter anti-slow-rug (SLOWRUG_*)
 
 Slow rug = likuiditas dikuras pelan-pelan, bukan sekali cabut: harga

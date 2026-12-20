@@ -214,6 +214,15 @@ const CFG = {
   // filter lain tapi belum ada di daftar trending 30m.
   newTf30FetchMax: Math.floor(numEnv("NEW_TF30_FETCH_MAX", 8)),
   newTf30CacheMin: numEnv("NEW_TF30_CACHE_MIN", 5),
+  // 🧾 Gate fees/TVL (filter Mulyo 20 Des 2026, semua sinyal entry,
+  // dump peringatan tidak digate): A total fees >= 1 SOL per $10rb
+  // mcap (mcap $100rb -> min 10 SOL, $1jt -> min 100 SOL); B total
+  // TVL semua pool Meteora token < 10% mcap (gabungan, bukan 1 pool).
+  feesGateEnabled: boolEnv("FEES_GATE_ENABLED", true),
+  feesMinSolPer10kMcap: numEnv("FEES_MIN_SOL_PER_10K_MCAP", 1),
+  meteoraTvlMaxPctMcap: numEnv("METEORA_TVL_MAX_PCT_MCAP", 10),
+  feesGateCacheMin: numEnv("FEES_GATE_CACHE_MIN", 10),
+  feesGateMaxPages: Math.floor(numEnv("FEES_GATE_MAX_PAGES", 4, 1)),
 };
 
 // Pair SOL saja (perintah Mulyo): satu sisi wrapped SOL, sisi lain
@@ -272,6 +281,98 @@ export function wetReject(pool) {
     return "volume 30m/active TVL " + ratio.toFixed(1) + "% < " +
       CFG.wetVolTvl30MinPct + "% (pool kering, gate basah)";
   return null;
+}
+
+// 🧾 Gate fees/TVL (filter Mulyo 20 Des 2026): selama dua filter
+// utama lolos dan ada volume, tabrak. A: total fees (SOL) minimal
+// 1 SOL per $10rb mcap. B: total TVL pool Meteora (gabungan semua
+// pool token itu, bukan satu pool) di bawah 10% mcap. C (rata-rata
+// harga beli top10 holder) TIDAK diterapkan: datanya tidak tersedia
+// di API publik yang dipakai (Jupiter audit hanya % top holder,
+// tanpa harga beli; GMGN holder butuh key/endpoint lain).
+// Sumber A/B terprobe live 20 Des 2026: dlmm.datapi.meteora.ag dan
+// damm-v2.datapi.meteora.ag /pools?query=<mint> mengembalikan semua
+// pool DLMM/DAMM v2 token itu dengan tvl + cumulative_metrics.fees
+// (fee kumulatif seumur pool, USD). PROXY: ini fee pool Meteora
+// saja, BUKAN total fees token di semua venue (pump.fun/Raydium
+// tidak termasuk; Jupiter field "fees" satuannya tidak jelas,
+// pump.fun API mati) — jadi A lebih ketat dari total fees asli.
+// Konversi USD->SOL memakai harga SOL data pool. Data tidak
+// tersedia/gagal fetch = DITOLAK (fail-closed), konsisten gate lain.
+const meteoraTotalsCache = new Map(); // token -> {atMs, totals}
+export async function fetchMeteoraTokenTotals(token, nowMs, fetcher = fetchJson) {
+  const hit = meteoraTotalsCache.get(token);
+  if (hit && CFG.feesGateCacheMin > 0 &&
+      nowMs - hit.atMs < CFG.feesGateCacheMin * 60000) return hit.totals;
+  let tvlUsd = 0, feesUsd = 0, pools = 0, truncated = false;
+  for (const host of ["dlmm.datapi.meteora.ag", "damm-v2.datapi.meteora.ag"]) {
+    let total = null, fetched = 0;
+    for (let page = 1; page <= CFG.feesGateMaxPages; page++) {
+      const data = await fetcher("https://" + host +
+        "/pools?page_size=100&page=" + page + "&query=" +
+        encodeURIComponent(token), {}, 15000);
+      const rows = Array.isArray(data?.data) ? data.data : [];
+      total = num(data?.total);
+      fetched += rows.length;
+      for (const pool of rows) {
+        if (!pool || pool.is_blacklisted === true) continue;
+        if (pool.token_x?.address !== token && pool.token_y?.address !== token)
+          continue; // query bisa cocok nama token lain
+        tvlUsd += num(pool.tvl) ?? 0;
+        feesUsd += num(pool.cumulative_metrics?.fees) ?? 0;
+        pools++;
+      }
+      if (!rows.length || (total !== null && fetched >= total)) break;
+      if (page === CFG.feesGateMaxPages && total !== null && fetched < total)
+        truncated = true; // total TVL/fees belum lengkap
+    }
+  }
+  const totals = { tvlUsd, feesUsd, pools, truncated };
+  meteoraTotalsCache.set(token, { atMs: nowMs, totals });
+  if (meteoraTotalsCache.size > 200)
+    for (const k of [...meteoraTotalsCache.keys()].slice(0, meteoraTotalsCache.size - 200))
+      meteoraTotalsCache.delete(k);
+  return totals;
+}
+export function feesGateEval(c) {
+  if (!CFG.feesGateEnabled) return { reason: null, info: null };
+  const mcap = c?.mcap;
+  if (mcap === null || mcap === undefined || !(mcap > 0))
+    return { reason: "gate fees/TVL: mcap tidak tersedia", info: null };
+  const t = c.meteoraTotals;
+  if (!t) return { reason: "gate fees/TVL: data total fees/TVL Meteora tidak tersedia", info: null };
+  const solPrice = c.dlmm?.solPriceUsd ?? c.solPriceUsd ??
+    (CFG.printSolPriceUsd > 0 ? CFG.printSolPriceUsd : null);
+  if (!solPrice || !(solPrice > 0))
+    return { reason: "gate fees/TVL: harga SOL tidak tersedia", info: null };
+  const feesSol = t.feesUsd / solPrice;
+  const minFeesSol = mcap / 10_000 * CFG.feesMinSolPer10kMcap;
+  const tvlMaxUsd = mcap * CFG.meteoraTvlMaxPctMcap / 100;
+  const info = { feesSol, minFeesSol, tvlUsd: t.tvlUsd, tvlMaxUsd,
+    pools: t.pools, truncated: t.truncated, solPriceUsd: solPrice };
+  c.feesGate = info;
+  if (feesSol < minFeesSol)
+    return { reason: "gate fees: total fees Meteora " + feesSol.toFixed(2) +
+      " SOL < min " + minFeesSol.toFixed(2) + " SOL (" +
+      CFG.feesMinSolPer10kMcap + " SOL per $10rb mcap)", info };
+  if (t.truncated)
+    return { reason: "gate TVL: data pool Meteora tidak lengkap (>" +
+      CFG.feesGateMaxPages * 100 + " pool, total TVL belum pasti)", info };
+  if (!(t.tvlUsd < tvlMaxUsd))
+    return { reason: "gate TVL: total TVL Meteora " + fmtUsd(t.tvlUsd) +
+      " >= " + CFG.meteoraTvlMaxPctMcap + "% mcap (" + fmtUsd(tvlMaxUsd) + ")", info };
+  return { reason: null, info };
+}
+export const feesGateReject = (c) => feesGateEval(c).reason;
+export function feesGateLine(c) {
+  if (!CFG.feesGateEnabled) return "🧾 Gate fees/TVL mati";
+  const g = c?.feesGate;
+  if (!g) return "🧾 Gate fees/TVL: data tidak tersedia";
+  return "🧾 Fees Meteora total " + g.feesSol.toFixed(2) + " SOL (min " +
+    g.minFeesSol.toFixed(2) + ") · TVL Meteora total " + fmtUsd(g.tvlUsd) +
+    " (maks <" + CFG.meteoraTvlMaxPctMcap + "% mcap = " + fmtUsd(g.tvlMaxUsd) +
+    ", " + g.pools + " pool) — lolos gate fees/TVL" +
+    " (fee kumulatif pool Meteora saja, bukan semua venue)";
 }
 
 // Angka API saja: ""/true/[] bukan 0/1 (Number("")===0 membuat field
@@ -1302,6 +1403,7 @@ function commonLines(c, nowMs, type) {
       (CFG.wetVolTvl30MinPct > 0
         ? " (gate basah ≥" + CFG.wetVolTvl30MinPct + "%)" : " (gate basah mati)"),
     ...(type === "dump" ? [] : [
+      feesGateLine(c),
       flexRangeLine(type, c, { maxBins: CFG.rangeMaxBins,
         volaMult: (FLEX_RANGE_DEFAULTS[type]?.volaMult || 6) * CFG.rangeVolaMultScale }),
       printingLine(c, type)]),
@@ -1642,15 +1744,37 @@ async function runTick(dryRun) {
       await sleep(150);
     }
     sources.jupiterEnrich = jupOk + "/" + enrichTokens.length;
+    // 🧾 Total fees/TVL Meteora per token hanya untuk kandidat tahap
+    // 1 yang sama (hemat API); gagal/429 = kandidat itu fail-closed
+    // di gate, tipe lain jalan terus. Dump tidak digate, tapi token
+    // dump yang juga kandidat entry tetap butuh datanya.
+    if (CFG.feesGateEnabled) {
+      let ok = 0;
+      for (const c of enrichTokens) {
+        try {
+          c.meteoraTotals = await fetchMeteoraTokenTotals(c.token, nowMs);
+          ok++;
+        } catch (e) {
+          if (e?.status === 429) { sources.feesGate = "429 di " + ok + "/" + enrichTokens.length; break; }
+        }
+        await sleep(150);
+      }
+      if (!sources.feesGate) sources.feesGate = ok + "/" + enrichTokens.length;
+    }
     // New-pool dinilai per pool; salin data enrich token ke pool-nya.
     const enrichedByToken = new Map(enrichTokens.map((c) => [c.token, c]));
     for (const c of [...newPass, ...curvePreDedup, ...flipPreDedup]) {
       const e = enrichedByToken.get(c.token);
-      if (e && e !== c) for (const k of ["jup", "botsPct", "organicScore", "topHoldersPct", "authorityActive", "buyRatio5m"])
+      if (e && e !== c) for (const k of ["jup", "botsPct", "organicScore", "topHoldersPct", "authorityActive", "buyRatio5m", "meteoraTotals"])
         if (c[k] === null || c[k] === undefined) c[k] = e[k];
     }
     // Tahap 2: slow rug untuk SEMUA tipe + reversal penuh.
-    let slowrugDitolak = 0;
+    let slowrugDitolak = 0, feesGateDitolak = 0;
+    const feesGateOf = (c) => {
+      const r = feesGateReject(c);
+      if (r) feesGateDitolak++;
+      return r;
+    };
     const slowrugOf = (c, poolOverride) => {
       const pool = poolOverride || c.dlmm?.pool || c.pool;
       const r = slowrugReject(c, pool ? state.history?.[pool] : null, nowMs);
@@ -1671,20 +1795,20 @@ async function runTick(dryRun) {
     }
     for (const c of pumpPass) {
       if (dumpTokens.has(c.token)) { bump(rejected.pump, "dump terdeteksi, bukan pump"); continue; }
-      const sr = pumpReject(c, true) || slowrugOf(c);
+      const sr = pumpReject(c, true) || slowrugOf(c) || feesGateOf(c);
       if (sr) bump(rejected.pump, sr);
       else alerts.push({ type: "pump", c, text: pumpMessage(c, nowMs) });
     }
     for (const c of newPass) {
       if (dumpTokens.has(c.token)) { bump(rejected.newPool, "dump terdeteksi"); continue; }
-      const sr = newPoolReject(c, nowMs) || slowrugOf(c, c.pool);
+      const sr = newPoolReject(c, nowMs) || slowrugOf(c, c.pool) || feesGateOf(c);
       if (sr) bump(rejected.newPool, sr);
       else alerts.push({ type: "new", c, text: newPoolMessage(c, nowMs) });
     }
     const pumpTokens = new Set(alerts.filter((a) => a.type === "pump").map((a) => a.c.token));
     let reversalTerdekat = null;
     for (const c of revPre) {
-      const rr = reversalReject(c, nowMs) || slowrugOf(c);
+      const rr = reversalReject(c, nowMs) || slowrugOf(c) || feesGateOf(c);
       if (rr) {
         bump(rejected.reversal, rr);
         if (!reversalTerdekat)
@@ -1704,7 +1828,7 @@ async function runTick(dryRun) {
     const alertedTokens = new Set(alerts.map((a) => a.c.token));
     let curveTerdekat = null;
     for (const c of curvePreDedup) {
-      const cr = curveReject(c, nowMs) || slowrugOf(c);
+      const cr = curveReject(c, nowMs) || slowrugOf(c) || feesGateOf(c);
       if (cr) {
         bump(rejected.curve, cr);
         if (!curveTerdekat) curveTerdekat = { symbol: c.symbol,
@@ -1724,7 +1848,7 @@ async function runTick(dryRun) {
     const alertedTokens2 = new Set(alerts.map((a) => a.c.token));
     let flipTerdekat = null;
     for (const c of flipPreDedup) {
-      const fr = flipReject(c, nowMs, state.history?.[c.dlmm.pool]) || slowrugOf(c);
+      const fr = flipReject(c, nowMs, state.history?.[c.dlmm.pool]) || slowrugOf(c) || feesGateOf(c);
       if (fr) {
         bump(rejected.flip, fr);
         if (!flipTerdekat) flipTerdekat = { symbol: c.symbol,
@@ -1810,7 +1934,7 @@ async function runTick(dryRun) {
       lolosCurve: alerts.filter((a) => a.type === "curve").length,
       lolosFlip: alerts.filter((a) => a.type === "flip").length,
       lolosDump: alerts.filter((a) => a.type === "dump").length,
-      slowrugDitolak, reversalTerdekat, curveTerdekat, flipTerdekat,
+      slowrugDitolak, feesGateDitolak, reversalTerdekat, curveTerdekat, flipTerdekat,
       poolRiwayat: Object.keys(state.history || {}).length,
       terkirim: sent, gagalKirim, skipCooldown: skippedCooldown, rejected,
     }));
@@ -2174,6 +2298,48 @@ else if (cmd === "--test" || cmd === "test") {
   const candBad = { pool: "bukan-alamat!!", tf30: null, activeTvl: 1, liq: 1 };
   const rBad = await fetchNewPoolTf30([candBad], nowT, 8, 5, fakeFetcher);
   eq("new tf30 alamat liar tidak difetch", rBad.status, "tidak-perlu");
+  // 🧾 Gate fees/TVL contoh persis Mulyo (harga SOL $100 biar bersih).
+  const fg = (mcap, feesUsd, tvlUsd, extra = {}) => feesGateEval({
+    mcap, dlmm: { solPriceUsd: 100 },
+    meteoraTotals: { feesUsd, tvlUsd, pools: 2, truncated: false, ...extra } });
+  eq("gate fees mcap 100k fees 10 SOL lolos", fg(100_000, 1000, 9_900).reason, null);
+  eq("gate fees mcap 100k fees 9,9 SOL gagal",
+    (fg(100_000, 990, 9_900).reason || "").includes("gate fees"), true);
+  eq("gate fees mcap 1jt fees 100 SOL lolos", fg(1_000_000, 10_000, 99_000).reason, null);
+  eq("gate fees mcap 1jt fees 99 SOL gagal",
+    (fg(1_000_000, 9_900, 99_000).reason || "").includes("gate fees"), true);
+  eq("gate TVL mcap 100k total 9,9k lolos", fg(100_000, 1000, 9_900).reason, null);
+  eq("gate TVL mcap 100k total 10k gagal (harus di bawah)",
+    (fg(100_000, 1000, 10_000).reason || "").includes("gate TVL"), true);
+  eq("gate TVL mcap 1jt total 100k gagal",
+    (fg(1_000_000, 10_000, 100_000).reason || "").includes("gate TVL"), true);
+  eq("gate fees data hilang ditolak",
+    (feesGateEval({ mcap: 100_000, dlmm: { solPriceUsd: 100 } }).reason || "")
+      .includes("tidak tersedia"), true);
+  eq("gate fees mcap hilang ditolak",
+    (feesGateEval({ dlmm: { solPriceUsd: 100 },
+      meteoraTotals: { feesUsd: 1000, tvlUsd: 1, pools: 1 } }).reason || "")
+      .includes("mcap"), true);
+  // Gabungan multi-pool dijumlah (DLMM + DAMM v2), pool token lain
+  // dan blacklist tidak ikut.
+  const fgTok = fakeAddr(60);
+  const fgPool = (tvl, fees, tok = fgTok, black = false) => ({
+    tvl, cumulative_metrics: { fees }, is_blacklisted: black,
+    token_x: { address: tok }, token_y: { address: SOL_MINT } });
+  const fgFetcher = async (url) => url.includes("damm-v2")
+    ? { total: 1, data: [fgPool(3_000, 400)] }
+    : { total: 3, data: [fgPool(4_000, 400), fgPool(2_900, 200),
+        fgPool(999_999, 999_999, fakeAddr(61)), fgPool(999_999, 999_999, fgTok, true)] };
+  const fgTotals = await fetchMeteoraTokenTotals(fgTok, nowT, fgFetcher);
+  eq("gate totals TVL gabungan multi-pool", fgTotals.tvlUsd, 9_900);
+  eq("gate totals fees gabungan multi-pool", fgTotals.feesUsd, 1000);
+  eq("gate totals jumlah pool", fgTotals.pools, 3);
+  eq("gate totals gabungan lolos contoh Mulyo",
+    feesGateEval({ mcap: 100_000, dlmm: { solPriceUsd: 100 },
+      meteoraTotals: fgTotals }).reason, null);
+  const fgCand = { mcap: 100_000, dlmm: { solPriceUsd: 100 }, meteoraTotals: fgTotals };
+  feesGateEval(fgCand);
+  eq("gate baris pesan tampil", feesGateLine(fgCand).includes("lolos gate fees/TVL"), true);
   console.log("self-test: " + pass + " lolos, " + fail + " gagal");
   if (fail) process.exit(1);
 } else {
