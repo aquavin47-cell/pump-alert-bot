@@ -150,6 +150,23 @@ holders/top/dev/bots/organic/authority, saran range bid-ask
 fleksibel, CA, pool, link, data masih kurang, peringatan pool
 baru risiko tinggi.
 
+## 🔍 Cek CA lewat Telegram
+
+Kirim CA token Solana ke bot (chat pemilik, id sama dengan
+`TELEGRAM_CHAT_ID`), bot membalas analisis token itu: kriteria
+trenches yang sama + RugCheck + pool DLMM/DLMM Pro pair SOL
+token itu (maks 3 teratas volume). Boleh CA polos, di dalam
+teks, atau link DexScreener/GMGN/BubbleMaps. Hasil **selalu
+dibalas**, termasuk 🔴 Red Flag Tinggi, dengan alasan tolak
+disebut jelas. Pesan tanpa CA atau `/start`/`/help` dibalas
+cara pakai. Chat lain diabaikan diam-diam.
+
+Polling `getUpdates` jalan bersamaan loop scan dalam satu
+proses PM2 yang sama, offset disimpan di `state-trenches.json`
+agar pesan lama tidak diproses ulang. CA sama berulang <10
+detik diabaikan. Uji tanpa Telegram:
+`node bot.mjs --check-ca <CA>` mencetak analisisnya saja.
+
 ## Pasang di VPS
 
 Folder repo yang sama dengan bot alert lama, `.env` lama
@@ -174,8 +191,10 @@ pm2 save
 ```
 
 Mode: `--loop` scan tiap `LOOP_INTERVAL_SEC` (default 60
-detik), tanpa argumen sekali jalan, `--dry-run` tanpa kirim dan
-tanpa tulis state, `self-test` tanpa jaringan. Cooldown
+detik) + polling cek CA, tanpa argumen sekali jalan,
+`--dry-run` tanpa kirim dan tanpa tulis state,
+`--check-ca <CA>` analisis satu CA tanpa kirim, `self-test`
+tanpa jaringan. Cooldown
 `ALERT_COOLDOWN_MIN` (default 60 menit) per token, maks
 `ALERT_MAX_PER_SCAN` (default 3) alert per scan urut skor.
 State di `state-trenches.json` (state bot lama tidak dipakai;

@@ -29,10 +29,18 @@
 //
 // Telegram: TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID dari .env (nama
 // sama dengan bot alert lama). State state-trenches.json. Mode:
-//   node bot.mjs --loop     scan tiap LOOP_INTERVAL_SEC (PM2)
+//   node bot.mjs --loop     scan tiap LOOP_INTERVAL_SEC (PM2) +
+//                           polling Telegram untuk fitur cek CA
 //   node bot.mjs            sekali jalan, kirim bila ada yang lolos
 //   node bot.mjs --dry-run  sekali jalan tanpa kirim, tanpa tulis state
+//   node bot.mjs --check-ca <CA>  analisis satu CA, cetak, tanpa kirim
 //   node bot.mjs self-test  uji logika, tanpa jaringan
+//
+// Fitur cek CA: pemilik (chat id = TELEGRAM_CHAT_ID) mengirim CA
+// token Solana ke bot, bot membalas analisis kriteria trenches +
+// RugCheck + pool DLMM/DLMM Pro token itu. Hasil selalu dibalas,
+// termasuk Red Flag Tinggi, dengan alasan tolak disebut jelas.
+// Chat lain diabaikan diam-diam.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -168,7 +176,8 @@ async function fetchJson(url, opts = {}, timeoutMs = 20000) {
 
 // ------------------------------------------------------------------ state
 function loadState() {
-  const fresh = { version: 1, alerted: {}, alertedNewPool: {}, ticks: 0 };
+  const fresh = { version: 1, alerted: {}, alertedNewPool: {}, ticks: 0,
+    tgOffset: 0 };
   try {
     const s = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
     if (!s || typeof s !== "object" || Array.isArray(s)) return fresh;
@@ -181,7 +190,9 @@ function loadState() {
     };
     return { version: 1, alerted: pick(s.alerted),
       alertedNewPool: pick(s.alertedNewPool),
-      ticks: Number.isFinite(s.ticks) ? s.ticks : 0 };
+      ticks: Number.isFinite(s.ticks) ? s.ticks : 0,
+      tgOffset: Number.isFinite(s.tgOffset) && s.tgOffset > 0
+        ? Math.floor(s.tgOffset) : 0 };
   } catch { /* state baru */ }
   return fresh;
 }
@@ -193,6 +204,18 @@ function saveState(state) {
     fs.fsyncSync(fd);
   } finally { fs.closeSync(fd); }
   fs.renameSync(tmp, STATE_PATH);
+}
+// Offset polling Telegram disimpan terpisah dari tick scan: baca-
+// ubah-tulis agar cooldown alert di state tidak tertimpa, dan tick
+// scan mempertahankan offset terbaru dari disk sebelum menyimpan.
+function persistTgOffset(offset) {
+  try {
+    const s = loadState();
+    if (offset > s.tgOffset) { s.tgOffset = offset; saveState(s); }
+  } catch (e) {
+    console.error("gagal simpan offset telegram: " +
+      String(e?.message || e).slice(0, 120));
+  }
 }
 function acquireLock() {
   const token = process.pid + ":" + crypto.randomUUID();
@@ -381,6 +404,44 @@ export function applyMeteora30m(c, src) {
   if (src.liq !== null) c.liq = src.liq;
   if (c.mcap === null) c.mcap = src.mcap;
   return c;
+}
+
+// Pool Meteora satu token untuk fitur cek CA. Filter token_x/token_y
+// terprobe live 21 Des 2026 (token_x=<CA> mengembalikan semua pool
+// token itu, termasuk yang kecil). Ambil timeframe 5m + 30m lalu
+// gabung per pool: volume5m dari 5m, volume30m/fee dari 30m.
+// Mengembalikan null bila semua fetch gagal (tidak terukur), []
+// bila memang tidak ada pool DLMM/DLMM Pro pair SOL.
+export async function fetchMeteoraTokenPools(token, fetcher) {
+  const byPool = new Map();
+  let ok = 0;
+  const jobs = [];
+  for (const side of ["token_x", "token_y"])
+    for (const tf of ["5m", "30m"])
+      jobs.push([side, tf]);
+  const settled = await Promise.allSettled(jobs.map(([side, tf]) => {
+    const url = "https://pool-discovery-api.datapi.meteora.ag/pools" +
+      "?page_size=50&timeframe=" + tf + "&category=trending&filter_by=" +
+      encodeURIComponent(side + "=" + token);
+    return fetcher(url).then((data) => ({ tf, data }));
+  }));
+  for (const r of settled) {
+    if (r.status !== "fulfilled") continue;
+    ok++;
+    for (const p of (Array.isArray(r.value.data?.data) ? r.value.data.data : [])) {
+      if (!p || typeof p !== "object") continue;
+      const c = meteoraPool(p, r.value.tf);
+      if (c.token !== token || !c.pool || c.pairSol !== true) continue;
+      if (!NEW_POOL_TYPES.has(c.poolType)) continue;
+      if (!byPool.has(c.pool)) byPool.set(c.pool, c);
+      else mergeCandidate(byPool.get(c.pool), c);
+    }
+  }
+  if (!ok) return null;
+  return [...byPool.values()]
+    .sort((a, b) => (b.vol30m || 0) - (a.vol30m || 0) ||
+      (b.vol5m || 0) - (a.vol5m || 0))
+    .slice(0, 3);
 }
 
 export function geckoPool(p) {
@@ -1016,7 +1077,8 @@ function fitMessage(blocks) {
   const joined = () => arr.join("\n\n");
   while (joined().length > 3950) {
     const idx = arr.findIndex((b) => b.startsWith("<b>Kenapa lolos</b>") ||
-      b.startsWith("<b>Hati-hati</b>"));
+      b.startsWith("<b>Hati-hati</b>") ||
+      b.startsWith("<b>Alasan tolak</b>"));
     if (idx < 0) break;
     const lines = arr[idx].split("\n");
     const hasNote = lines[lines.length - 1].includes("dipotong");
@@ -1208,6 +1270,206 @@ export function newPoolMessage(c, ev, nowMs) {
   return fitMessage(blocks);
 }
 
+// ---------------------------------------------------------- cek CA
+// Balasan fitur cek CA: kesimpulan sama seperti alert trenches,
+// tapi selalu dibalas termasuk Red Flag Tinggi, alasan tolak
+// disebut jelas, plus pool DLMM/DLMM Pro token itu.
+export function checkCaMessage(c, ev, pools, nowMs) {
+  const icon = ev.verdict === "Relatif Sehat" ? "🟢"
+    : ev.verdict === "Perlu Hati-hati" ? "🟡" : "🔴";
+  const p = ev.score.parts;
+  const authority = c.mintAuthority === null || c.freezeAuthority === null
+    ? "tidak diketahui"
+    : "mint " + (c.mintAuthority ? "AKTIF" : "No") +
+      " · freeze " + (c.freezeAuthority ? "AKTIF" : "No");
+  const dbcLine = isDbc(c)
+    ? "Progress DBC: " + (c.graduatedPool ||
+        (c.bondingCurvePct !== null && c.bondingCurvePct >= 100)
+        ? "sudah graduated/migrasi"
+        : c.bondingCurvePct !== null
+        ? c.bondingCurvePct.toFixed(1) + "% (band sehat " +
+          CFG.dbcProgressMinPct + "-" + CFG.dbcProgressMaxPct + "%)"
+        : "tidak terukur dari API")
+    : "Progress DBC: bukan token DBC" +
+      (c.launchpad ? " (launchpad " + safeText(c.launchpad, 24) + ")" : "");
+  const blocks = [
+    "<b>🔍 CEK CA " + icon + " " + escHtml(ev.verdict.toUpperCase()) +
+      " · SKOR " + ev.score.total + "/100 · " + escText(c.symbol, 32) + "</b>\n" +
+      "<i>Skor: likuiditas " + p.likuiditas + "/20 · mcap " + p.mcap +
+      "/15 · volume " + p.volume + "/20 · tx " + p.tx +
+      "/10 · umur/progress " + p.umurProgress + "/10 · holder " +
+      p.holder + "/15 · organik " + p.organik + "/10</i>",
+    section("Saran", bullet(escHtml(ev.suggestion) +
+      " — relatif sehat = risiko rug lebih rendah, BUKAN aman 100%")),
+  ];
+  if (ev.rejects.length)
+    blocks.push(section("Alasan tolak", bullets(ev.rejects)));
+  if (ev.reasons.length)
+    blocks.push(section("Kenapa lolos", bullets(ev.reasons)));
+  if (ev.cautions.length)
+    blocks.push(section("Hati-hati", bullets(ev.cautions)));
+  blocks.push(
+    section("Data kunci", [
+      bullet("Likuiditas: " + fmtUsd(c.liq) + " · Mcap: " + fmtUsd(c.mcap)),
+      bullet("Volume: 5m " + fmtUsd(c.vol5m) + " / 1j " + fmtUsd(c.vol1h)),
+      bullet("Transaksi 5m: " + (c.tx5m ?? "?") +
+        (c.buys5m !== null && c.sells5m !== null
+          ? " (buy " + c.buys5m + " / sell " + c.sells5m + ")" : "")),
+      bullet("Pair age: " + fmtAgeMin(ev.ageMin) + " · Dex: " +
+        escText(c.dex, 24)),
+      bullet("Harga: 5m " + fmtPct(c.price5m) + " / 1j " + fmtPct(c.price1h)),
+      bullet(escHtml(dbcLine)),
+    ].join("\n")),
+    section("Keamanan", [
+      bullet("Authority: " + authority),
+      bullet("Top holders: " + (c.topHoldersPct?.toFixed(1) ?? "?") + "% (" +
+        escText(c.topHoldersSource || "sumber tidak diketahui", 48) +
+        "; API tidak menyatakan jumlah holder-nya, bukan klaim top10)"),
+      bullet("Holders: " + (c.holders ?? "?") +
+        " · Dev: " + (c.devPct?.toFixed(2) ?? "?") + "%" +
+        " · Bots (Jupiter): " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
+        " · Organic: " + (c.organicScore?.toFixed(0) ?? "?")),
+      bullet("Bundler: " + (c.bundlerHoldPct !== null
+          ? "pegang " + c.bundlerHoldPct.toFixed(1) + "% supply (ATH)" +
+            (c.bundlerCount !== null ? ", " + c.bundlerCount + " bundle" : "")
+          : "tidak terukur") +
+        " · Sniper: " + (c.sniperPct !== null
+          ? c.sniperPct.toFixed(1) + "%"
+          : c.sniperCount !== null ? c.sniperCount + " wallet"
+          : "tidak terukur dari API yang dipakai") +
+        " · Insider: " + (c.insiderPct?.toFixed(1) ?? "tidak terukur") +
+        (c.insiderPct !== null ? "%" : "")),
+      bullet(escHtml(rugCheckLine(c))),
+    ].join("\n")),
+  );
+  if (pools === null)
+    blocks.push(section("Pool DLMM/DLMM Pro",
+      bullet("Tidak terukur: API Meteora gagal dihubungi.")));
+  else if (!pools.length)
+    blocks.push(section("Pool DLMM/DLMM Pro",
+      bullet("Tidak ada pool DLMM/DLMM Pro pair SOL tercatat di Meteora.")));
+  else
+    blocks.push(section("Pool DLMM/DLMM Pro (teratas volume)",
+      pools.map((pool) => bullet(
+        poolTypeLabel(pool) + " · umur " +
+        fmtAgeMin(poolAgeMinOf(pool, nowMs)) +
+        " · likuiditas " + fmtUsd(pool.liq) +
+        " · activeTVL " + fmtUsd(pool.activeTvl) +
+        " · vol 5m " + fmtUsd(pool.vol5m) + " / 30m " + fmtUsd(pool.vol30m) +
+        " · fee/activeTVL " + (pool.feeActiveTvl30mPct !== null
+          ? pool.feeActiveTvl30mPct.toFixed(4) + "%/30m" : "?") +
+        " · bin step " + (pool.binStep ?? "tidak terukur") +
+        "\n  Pool: <code>" + escHtml(pool.pool) + "</code>")).join("\n")));
+  blocks.push(
+    section("CA / Pool", [
+      bullet("CA: <code>" + escHtml(c.token) + "</code>"),
+      ...(c.pool ? [bullet("Pool pair terbaik: <code>" +
+        escHtml(c.pool) + "</code>")] : []),
+    ].join("\n")),
+  );
+  const links = [
+    ["DexScreener", "https://dexscreener.com/solana/" +
+      encodeURIComponent(c.pool || c.token)],
+    ["GMGN", "https://gmgn.ai/sol/token/" + encodeURIComponent(c.token)],
+    ["BubbleMaps", "https://app.bubblemaps.io/sol/token/" +
+      encodeURIComponent(c.token)],
+  ];
+  if (pools && pools.length)
+    links.push(["Meteora", "https://app.meteora.ag/dlmm/" +
+      encodeURIComponent(pools[0].pool)]);
+  blocks.push(
+    section("Link", linkLine(links)),
+    section("Sumber &amp; data kurang", [
+      bullet("Sumber: DexScreener pair SOL terbaik + Jupiter + RugCheck + Meteora pool discovery"),
+      bullet("Data masih kurang: " +
+        escHtml(ev.missing.length ? ev.missing.join("; ") : "tidak ada")),
+    ].join("\n")),
+    "⚠️ Hasil cek CA, bukan saran beli. Token baru bisa rug walau lolos.",
+  );
+  return fitMessage(blocks);
+}
+
+// Analisis satu CA untuk fitur cek CA: enrich sama seperti alert
+// trenches + pool Meteora token itu, nilai dengan evaluate yang
+// sama. Selalu menghasilkan pesan, walau red flag.
+export async function analyzeCa(ca, fetcher = fetchJson, nowMs = Date.now()) {
+  const c = blankCandidate(ca);
+  c.sources = ["Cek CA"];
+  const [, pools] = await Promise.all([
+    enrich(c, fetcher),
+    fetchMeteoraTokenPools(ca, fetcher).catch(() => null),
+  ]);
+  const ev = evaluate(c, nowMs);
+  return { c, ev, pools, message: checkCaMessage(c, ev, pools, nowMs) };
+}
+
+// Ekstrak CA Solana dari teks/link. Base58 32-44 karakter yang
+// berdiri sendiri (bukan potongan string lebih panjang), hasil
+// decode tepat 32 byte. Link GMGN/BubbleMaps /token/<CA> dan
+// DexScreener didahulukan urutan kemunculannya di teks.
+const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+export function isValidMint(s) {
+  if (typeof s !== "string" || !MINT_RE.test(s)) return false;
+  let bytes = [0];
+  for (const ch of s) {
+    let carry = B58_ALPHABET.indexOf(ch);
+    if (carry < 0) return false;
+    for (let i = 0; i < bytes.length; i++) {
+      carry += bytes[i] * 58;
+      bytes[i] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry) { bytes.push(carry & 0xff); carry >>= 8; }
+  }
+  let leading = 0;
+  while (leading < s.length && s[leading] === "1") leading++;
+  return leading + bytes.length === 32 ||
+    (leading > 0 && leading + bytes.length - 1 === 32 && bytes[bytes.length - 1] === 0);
+}
+export function extractCa(text) {
+  const matches = String(text || "")
+    .match(/(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])/g) || [];
+  for (const m of matches) if (isValidMint(m)) return m;
+  return null;
+}
+
+export const HELP_TEXT =
+  "Kirim CA token Solana, kubalas analisis trenches + RugCheck + pool DLMM.\n" +
+  "Boleh CA polos atau link DexScreener/GMGN yang memuat CA-nya.";
+
+// Proses satu update Telegram. Hanya pemilik (chat id sama dengan
+// tujuan alert) yang dilayani; chat lain diabaikan diam-diam.
+// deps bisa diinjeksi untuk self-test.
+export async function handleTelegramUpdate(update, deps = {}) {
+  const ownerChat = String(deps.ownerChat ?? TG_CHAT);
+  const send = deps.send || ((text) => sendTelegram(text));
+  const analyze = deps.analyze || ((ca) => analyzeCa(ca));
+  const nowMs = deps.nowMs ?? Date.now();
+  const lastCaAt = deps.lastCaAt || new Map();
+  const msg = update?.message || update?.edited_message;
+  if (!msg || String(msg.chat?.id ?? "") !== ownerChat || !ownerChat)
+    return "abaikan";
+  const text = String(msg.text || msg.caption || "").trim();
+  const ca = extractCa(text);
+  if (!ca) {
+    await send(HELP_TEXT);
+    return "bantuan";
+  }
+  if (nowMs - (lastCaAt.get(ca) || 0) < 10_000) return "rate-limit";
+  lastCaAt.set(ca, nowMs);
+  try {
+    const { message } = await analyze(ca);
+    await send(message);
+    return "cek-ca";
+  } catch (e) {
+    console.error("cek CA gagal: " +
+      String(e?.message || e).slice(0, 200));
+    await send("Cek CA gagal: data token tidak bisa diambil sekarang. " +
+      "Coba lagi sebentar lagi.");
+    return "gagal";
+  }
+}
+
 // --------------------------------------------------------------- Telegram
 // Teks polos dari pesan HTML untuk fallback: link dipertahankan sebagai
 // "Label: URL", tag lain dibuang, entity dikembalikan.
@@ -1248,6 +1510,69 @@ async function sendTelegram(text, fetcher = fetch, token = TG_TOKEN, chat = TG_C
     } catch (e) { lastErr = e; await sleep(1000); }
   }
   throw lastErr;
+}
+
+// Polling Telegram untuk fitur cek CA. Jalan bersamaan loop scan
+// dalam satu proses PM2; lock scan tidak dipakai di sini dan
+// polling tidak menghalangi scan. Offset disimpan di state agar
+// pesan lama tidak diproses ulang setelah restart. Token tidak
+// pernah dicetak (redactUrl).
+export async function pollTelegramOnce(offset, deps = {}) {
+  const token = deps.token ?? TG_TOKEN;
+  const fetcher = deps.fetcher || fetch;
+  const handle = deps.handle ||
+    ((u) => handleTelegramUpdate(u, deps.handleDeps));
+  const url = "https://api.telegram.org/bot" + token +
+    "/getUpdates?timeout=25&allowed_updates=" +
+    encodeURIComponent(JSON.stringify(["message"])) +
+    (offset > 0 ? "&offset=" + offset : "");
+  const res = await fetcher(url, { signal: AbortSignal.timeout(35_000) });
+  if (!res.ok) {
+    const err = new Error("Telegram getUpdates HTTP " + res.status);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  const updates = Array.isArray(data?.result) ? data.result : [];
+  let next = offset;
+  for (const u of updates) {
+    if (Number.isFinite(u?.update_id)) next = Math.max(next, u.update_id + 1);
+    try { await handle(u); }
+    catch (e) {
+      console.error("proses update telegram gagal: " +
+        String(e?.message || e).slice(0, 200));
+    }
+  }
+  return next;
+}
+async function pollingLoop(stopState) {
+  if (!TG_TOKEN || !TG_CHAT) {
+    console.log("polling cek CA mati: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID belum diisi");
+    return;
+  }
+  let offset = loadState().tgOffset || 0;
+  const lastCaAt = new Map();
+  let backoffMs = 5_000;
+  console.log("polling cek CA mulai, offset " + offset);
+  while (!stopState.stop) {
+    try {
+      const next = await pollTelegramOnce(offset, {
+        handleDeps: { lastCaAt },
+      });
+      if (next !== offset) { offset = next; persistTgOffset(offset); }
+      backoffMs = 5_000;
+    } catch (e) {
+      const status = e?.status;
+      console.error("polling telegram gagal" +
+        (status ? " HTTP " + status : "") + ": " +
+        String(e?.message || e).slice(0, 160) +
+        " — coba lagi " + Math.round(backoffMs / 1000) + " dtk");
+      // 409 = ada poller lain memakai bot yang sama; mundur lebih lama.
+      await sleep(status === 409 ? Math.max(backoffMs, 30_000) : backoffMs);
+      backoffMs = Math.min(60_000, backoffMs * 2);
+    }
+  }
+  console.log("polling cek CA berhenti");
 }
 
 // ------------------------------------------------------------------- scan
@@ -1464,16 +1789,21 @@ async function tick({ dryRun = false } = {}) {
   for (const [k, v] of Object.entries(state.alertedNewPool))
     if (nowMs - v > CFG.newPoolCooldownMs * 4) delete state.alertedNewPool[k];
   state.ticks++;
+  state.tgOffset = Math.max(state.tgOffset || 0, loadState().tgOffset || 0);
   saveState(state);
   return { ...r, sent };
 }
 
 async function loop() {
-  let stop = false;
-  process.on("SIGTERM", () => { stop = true; });
-  process.on("SIGINT", () => { stop = true; });
+  const stopState = { stop: false };
+  process.on("SIGTERM", () => { stopState.stop = true; });
+  process.on("SIGINT", () => { stopState.stop = true; });
   console.log("loop mulai, scan tiap " + CFG.loopIntervalMs / 1000 + " detik");
-  while (!stop) {
+  // Polling cek CA jalan bersamaan, tidak menunggu lock scan.
+  const polling = pollingLoop(stopState)
+    .catch((e) => console.error("polling cek CA berhenti karena error: " +
+      String(e?.message || e).slice(0, 200)));
+  while (!stopState.stop) {
     const lock = acquireLock();
     if (!lock) console.log("tick dilewati: lock dipegang proses lain");
     else {
@@ -1482,10 +1812,13 @@ async function loop() {
       catch (e) { console.error("tick gagal: " + String(e?.message || e).slice(0, 300)); }
       finally { clearInterval(heartbeat); releaseLock(lock); }
     }
-    for (let waited = 0; waited < CFG.loopIntervalMs && !stop; waited += 500)
+    for (let waited = 0; waited < CFG.loopIntervalMs && !stopState.stop; waited += 500)
       await sleep(Math.min(500, CFG.loopIntervalMs - waited));
   }
   console.log("loop berhenti bersih");
+  // Polling long-poll bisa butuh sampai 25 dtk untuk sadar stop;
+  // jangan tahan shutdown PM2 lebih dari itu.
+  await Promise.race([polling, sleep(26_000)]);
 }
 
 // -------------------------------------------------------------- self-test
@@ -1848,6 +2181,122 @@ async function selfTest() {
     await sendTelegram(poolMsg, fakeFetchOk, "token-uji", "chat-uji") &&
     okBodies.length === 1 && okBodies[0].parse_mode === "HTML", true);
 
+  // Fitur cek CA: ekstrak CA, pemilik saja, offset, red flag dibalas.
+  const caSolc = "9Dhqtqn6CbMobNBcEZVDD6MUNJjsxdx4RNrtKWAUSoLC";
+  eq("cek CA ekstrak CA polos", extractCa(caSolc), caSolc);
+  eq("cek CA ekstrak dari teks", extractCa("tolong cek " + caSolc + " ya"), caSolc);
+  eq("cek CA ekstrak link GMGN",
+    extractCa("https://gmgn.ai/sol/token/" + caSolc), caSolc);
+  eq("cek CA ekstrak link DexScreener",
+    extractCa("https://dexscreener.com/solana/" + caSolc), caSolc);
+  eq("cek CA ekstrak link BubbleMaps",
+    extractCa("https://app.bubblemaps.io/sol/token/" + caSolc), caSolc);
+  eq("cek CA teks tanpa CA", extractCa("halo bot"), null);
+  eq("cek CA string panjang bukan CA",
+    extractCa(caSolc + "abc"), null);
+  eq("cek CA mint valid", isValidMint(caSolc), true);
+  eq("cek CA mint tidak valid", isValidMint("bukan-ca"), false);
+  const sentCa = [];
+  const fakeDeps = {
+    ownerChat: "12345",
+    nowMs: now,
+    lastCaAt: new Map(),
+    send: async (t) => { sentCa.push(t); },
+    analyze: async (ca) => ({ message: "analisis " + ca }),
+  };
+  eq("cek CA chat bukan pemilik diabaikan",
+    await handleTelegramUpdate(
+      { update_id: 1, message: { chat: { id: 999 }, text: caSolc } },
+      fakeDeps), "abaikan");
+  eq("cek CA bukan pemilik tidak dibalas", sentCa.length, 0);
+  eq("cek CA pemilik dilayani",
+    await handleTelegramUpdate(
+      { update_id: 2, message: { chat: { id: 12345 }, text: caSolc } },
+      fakeDeps), "cek-ca");
+  eq("cek CA balasan terkirim", sentCa[0], "analisis " + caSolc);
+  eq("cek CA rate limit 10 dtk",
+    await handleTelegramUpdate(
+      { update_id: 3, message: { chat: { id: 12345 }, text: caSolc } },
+      { ...fakeDeps, nowMs: now + 5_000 }), "rate-limit");
+  eq("cek CA tanpa CA dibalas bantuan",
+    await handleTelegramUpdate(
+      { update_id: 4, message: { chat: { id: 12345 }, text: "/start" } },
+      fakeDeps), "bantuan");
+  eq("cek CA bantuan cara pakai",
+    sentCa[sentCa.length - 1].includes("Kirim CA token Solana"), true);
+  // Offset maju melewati update yang diproses.
+  const handledIds = [];
+  const fakePollFetch = async () => ({
+    ok: true, status: 200,
+    json: async () => ({ ok: true, result: [
+      { update_id: 41, message: { chat: { id: 12345 }, text: "halo" } },
+      { update_id: 43, message: { chat: { id: 12345 }, text: caSolc } },
+    ] }),
+  });
+  eq("polling offset maju",
+    await pollTelegramOnce(40, { token: "token-uji", fetcher: fakePollFetch,
+      handle: async (u) => { handledIds.push(u.update_id); } }), 44);
+  eq("polling semua update diproses", handledIds.join(","), "41,43");
+  // Red flag tetap dibalas dengan alasan tolak + pool.
+  const redCa = good();
+  redCa.token = caSolc; redCa.mcap = 900_000;
+  redCa.rugRisks = [{ name: "Freeze Authority still enabled", level: "danger" }];
+  const evRedCa = evaluate(redCa, now);
+  eq("cek CA red flag verdict", evRedCa.verdict, "Red Flag Tinggi");
+  const redMsg = checkCaMessage(redCa, evRedCa, [goodPool()], now);
+  eq("cek CA pesan judul red flag",
+    redMsg.startsWith("<b>🔍 CEK CA 🔴 RED FLAG TINGGI · SKOR "), true);
+  eq("cek CA pesan alasan tolak mcap",
+    redMsg.includes("<b>Alasan tolak</b>") &&
+    redMsg.includes("di luar band"), true);
+  eq("cek CA pesan alasan RugCheck danger",
+    redMsg.includes("RugCheck danger: Freeze Authority still enabled"), true);
+  eq("cek CA pesan saran hindari", redMsg.includes("Hindari"), true);
+  eq("cek CA pesan pool DLMM",
+    redMsg.includes("<b>Pool DLMM/DLMM Pro (teratas volume)</b>") &&
+    redMsg.includes("fee/activeTVL 0.3000%/30m"), true);
+  eq("cek CA pesan link BubbleMaps",
+    redMsg.includes(">BubbleMaps</a>") &&
+    redMsg.includes("https://app.bubblemaps.io/sol/token/" + caSolc), true);
+  eq("cek CA pesan CA dalam code",
+    redMsg.includes("<code>" + caSolc + "</code>"), true);
+  const noPoolMsg = checkCaMessage(good(), evGood, [], now);
+  eq("cek CA tanpa pool dinyatakan apa adanya",
+    noPoolMsg.includes("Tidak ada pool DLMM/DLMM Pro pair SOL"), true);
+  const poolFailMsg = checkCaMessage(good(), evGood, null, now);
+  eq("cek CA pool tidak terukur dinyatakan",
+    poolFailMsg.includes("Tidak terukur: API Meteora gagal"), true);
+  // Pool token: filter dlmm/dlmm_pro pair SOL, gabung 5m+30m, urut volume.
+  const poolRow = (type, addr, vol, extra = {}) => ({
+    pool_address: addr, pool_type: type, tvl: 20000, active_tvl: 18000,
+    volume: vol, swap_count: 50, fee: 10, fee_active_tvl_ratio: 0.2,
+    pool_created_at: now - 3600000,
+    dlmm_params: type === "dlmm" ? { bin_step: 50 } : null,
+    token_x: { address: caSolc, symbol: "SOLC", market_cap: 600000 },
+    token_y: { address: SOL_MINT, symbol: "SOL" },
+    ...extra,
+  });
+  const fakePoolFetcher = async (url) => {
+    const tf = url.includes("timeframe=5m") ? "5m" : "30m";
+    const sideY = url.includes(encodeURIComponent("token_y="));
+    if (sideY) return { total: 0, data: [] };
+    return { total: 3, data: tf === "5m"
+      ? [poolRow("dlmm", "PoolA1111111111111111111111111111111111111", 1000),
+         poolRow("dlmm_pro", "PoolB1111111111111111111111111111111111111", 500),
+         poolRow("damm_v2", "PoolC1111111111111111111111111111111111111", 9999)]
+      : [poolRow("dlmm", "PoolA1111111111111111111111111111111111111", 9000),
+         poolRow("dlmm_pro", "PoolB1111111111111111111111111111111111111", 20000),
+         poolRow("damm_v2", "PoolC1111111111111111111111111111111111111", 99999)] };
+  };
+  const tokenPools = await fetchMeteoraTokenPools(caSolc, fakePoolFetcher);
+  eq("pool token hanya dlmm/dlmm_pro", tokenPools.length, 2);
+  eq("pool token urut volume30m", tokenPools[0].poolType, "dlmm_pro");
+  eq("pool token vol5m dan vol30m tergabung",
+    tokenPools[0].vol5m === 500 && tokenPools[0].vol30m === 20000, true);
+  eq("pool token fetch gagal semua null",
+    await fetchMeteoraTokenPools(caSolc,
+      async () => { throw new Error("HTTP 500"); }), null);
+
   eq("redact token telegram",
     redactUrl("https://api.telegram.org/bot123:RAHASIA/sendMessage"),
     "https://api.telegram.org/bot***/sendMessage");
@@ -1859,11 +2308,21 @@ async function selfTest() {
 const isMain = (process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) ||
   process.argv.slice(2).some((a) =>
-    ["--loop", "--dry-run", "dry-run", "self-test"].includes(a));
+    ["--loop", "--dry-run", "dry-run", "self-test", "--check-ca"].includes(a));
 if (isMain) {
   const arg = process.argv[2] || "";
   if (arg === "self-test") await selfTest();
   else if (arg === "--loop") await loop();
+  else if (arg === "--check-ca") {
+    const ca = extractCa(process.argv[3] || "");
+    if (!ca) {
+      console.error("CA tidak valid. Pakai: node bot.mjs --check-ca <CA>");
+      process.exitCode = 2;
+    } else {
+      const { message } = await analyzeCa(ca);
+      console.log(message);
+    }
+  }
   else if (arg === "--dry-run" || arg === "dry-run") await tick({ dryRun: true });
   else if (arg === "") {
     const lock = acquireLock();
@@ -1875,7 +2334,7 @@ if (isMain) {
     }
   } else {
     console.error("mode tidak dikenal: " + arg +
-      " (pakai --loop, --dry-run, self-test, atau tanpa argumen)");
+      " (pakai --loop, --dry-run, --check-ca <CA>, self-test, atau tanpa argumen)");
     process.exitCode = 2;
   }
 }
