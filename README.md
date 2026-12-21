@@ -181,6 +181,30 @@ agar pesan lama tidak diproses ulang. CA sama berulang <10
 detik diabaikan. Uji tanpa Telegram:
 `node bot.mjs --check-ca <CA>` mencetak analisisnya saja.
 
+## 💧 Digest pool basah tiap 30 menit
+
+Tiap `WET_DIGEST_INTERVAL_MIN` (default 30) menit bot mengirim
+satu pesan daftar `WET_DIGEST_TOP_N` (default 5) pool
+DLMM/DLMM Pro pair token/SOL terbasah dengan skor. Universe:
+TVL ≥$10.000 (`WET_TVL_MIN_USD`), activeTVL ≥$5.000
+(`WET_ACTIVE_TVL_MIN_USD`), volume 30m ≥$5.000
+(`WET_VOL30_MIN_USD`), dari Meteora Pool Discovery timeframe
+30m trending. Skor 0–100 = fee/activeTVL 30m 40 +
+volume30/activeTVL 20 + tx30 15 + activeTVL sweet spot 10 +
+stabilitas harga 30m 15. Label **PRINTING** bila
+fee/activeTVL ≥0,15%/30m (`WET_PRINTING_FEE_PCT`),
+**SIDEWAYS** bila |harga 30m| ≤5% dan volatilitas 30m ≤3,
+**SIDEWAYS BASAH** bila dua-duanya.
+
+Digest tetap dikirim walau belum ada yang printing, dengan
+catatan jujur di pesan, supaya daftar teratasnya tetap
+terlihat. Jadwal disimpan di state (`wetDigestLastSentAt`):
+kirim pertama 30 menit setelah bot start pertama kali,
+sesudah restart kirim pada tick pertama bila sudah lewat
+interval dari kiriman terakhir (sekali, tidak mengejar
+ketinggalan dan tidak spam). Info saja, bukan saran masuk.
+Uji tanpa kirim: `node bot.mjs --wet-digest`.
+
 ## Pasang di VPS
 
 Folder repo yang sama dengan bot alert lama, `.env` lama
@@ -205,9 +229,11 @@ pm2 save
 ```
 
 Mode: `--loop` scan tiap `LOOP_INTERVAL_SEC` (default 60
-detik) + polling cek CA, tanpa argumen sekali jalan,
+detik) + polling cek CA + digest pool basah tiap 30 menit,
+tanpa argumen sekali jalan,
 `--dry-run` tanpa kirim dan tanpa tulis state,
-`--check-ca <CA>` analisis satu CA tanpa kirim, `self-test`
+`--check-ca <CA>` analisis satu CA tanpa kirim,
+`--wet-digest` digest pool basah sekarang tanpa kirim, `self-test`
 tanpa jaringan. Cooldown
 `ALERT_COOLDOWN_MIN` (default 60 menit) per token, maks
 `ALERT_MAX_PER_SCAN` (default 3) alert per scan urut skor.

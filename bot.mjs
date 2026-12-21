@@ -38,6 +38,7 @@
 //   node bot.mjs            sekali jalan, kirim bila ada yang lolos
 //   node bot.mjs --dry-run  sekali jalan tanpa kirim, tanpa tulis state
 //   node bot.mjs --check-ca <CA>  analisis satu CA, cetak, tanpa kirim
+//   node bot.mjs --wet-digest     digest pool basah sekarang, cetak
 //   node bot.mjs self-test  uji logika, tanpa jaringan
 //
 // Fitur cek CA: pemilik (chat id = TELEGRAM_CHAT_ID) mengirim CA
@@ -45,6 +46,14 @@
 // RugCheck + pool DLMM/DLMM Pro token itu. Hasil selalu dibalas,
 // termasuk Red Flag Tinggi, dengan alasan tolak disebut jelas.
 // Chat lain diabaikan diam-diam.
+//
+// Digest 💧 POOL BASAH (21 Des 2026): tiap WET_DIGEST_INTERVAL_MIN
+// menit (default 30) kirim daftar 5 pool DLMM/DLMM Pro pair SOL
+// terbasah dengan skor. Info saja, bukan saran masuk. Jadwal
+// disimpan di state (wetDigestLastSentAt) agar restart tidak spam:
+// kirim pertama 30 menit setelah bot start pertama kali, sesudah
+// restart kirim pada tick pertama bila sudah lewat interval dari
+// kiriman terakhir (sekali, bukan mengejar ketinggalan).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -134,6 +143,13 @@ const CFG = {
   newPoolEnrichMax: Math.floor(numEnv("NEWPOOL_ENRICH_MAX", 12)),
   newPoolScoreMin: numEnv("NEWPOOL_SCORE_MIN", 50),
   newPoolScoreStrongMin: numEnv("NEWPOOL_SCORE_STRONG_MIN", 70),
+  // 💧 Digest pool basah tiap 30 menit (info saja)
+  wetDigestIntervalMs: numEnv("WET_DIGEST_INTERVAL_MIN", 30, 1) * 60_000,
+  wetDigestTopN: Math.max(1, Math.floor(numEnv("WET_DIGEST_TOP_N", 5))),
+  wetPrintingFeePct: numEnv("WET_PRINTING_FEE_PCT", 0.15),
+  wetTvlMinUsd: numEnv("WET_TVL_MIN_USD", 10_000),
+  wetActiveTvlMinUsd: numEnv("WET_ACTIVE_TVL_MIN_USD", 5_000),
+  wetVol30MinUsd: numEnv("WET_VOL30_MIN_USD", 5_000),
 };
 
 const SOL_MINT = "So11111111111111111111111111111111111111112";
@@ -181,7 +197,7 @@ async function fetchJson(url, opts = {}, timeoutMs = 20000) {
 // ------------------------------------------------------------------ state
 function loadState() {
   const fresh = { version: 1, alerted: {}, alertedNewPool: {}, ticks: 0,
-    tgOffset: 0 };
+    tgOffset: 0, wetDigestLastSentAt: 0 };
   try {
     const s = JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
     if (!s || typeof s !== "object" || Array.isArray(s)) return fresh;
@@ -196,7 +212,9 @@ function loadState() {
       alertedNewPool: pick(s.alertedNewPool),
       ticks: Number.isFinite(s.ticks) ? s.ticks : 0,
       tgOffset: Number.isFinite(s.tgOffset) && s.tgOffset > 0
-        ? Math.floor(s.tgOffset) : 0 };
+        ? Math.floor(s.tgOffset) : 0,
+      wetDigestLastSentAt: Number.isFinite(s.wetDigestLastSentAt) &&
+        s.wetDigestLastSentAt > 0 ? s.wetDigestLastSentAt : 0 };
   } catch { /* state baru */ }
   return fresh;
 }
@@ -1618,6 +1636,157 @@ export async function handleTelegramUpdate(update, deps = {}) {
   }
 }
 
+// ------------------------------------------------- 💧 digest pool basah
+// Daftar pool DLMM/DLMM Pro pair SOL terbasah tiap 30 menit.
+// Universe: TVL >= $10rb, activeTVL >= $5rb, volume30 >= $5rb,
+// fee/activeTVL terukur. Skor 0-100: fee/activeTVL 40 (bobot
+// terbesar), volume30/activeTVL 20, tx30 15, activeTVL sweet
+// spot 10, stabilitas harga 30m 15 (sideways dapat poin,
+// trending ekstrem kurang). Info saja, bukan saran masuk.
+export function wetPoolScore(c) {
+  const fee = logPts(c.feeActiveTvl30mPct, 0.01, 1.0, 40);
+  const ratio = c.vol30m !== null && c.activeTvl
+    ? c.vol30m / c.activeTvl : null;
+  const volRatio = logPts(ratio, 0.05, 1.0, 20);
+  const tx = logPts(c.tx30m, 30, 1000, 15);
+  let active = 0;
+  if (c.activeTvl !== null && c.activeTvl > 0) {
+    active = c.activeTvl <= 50_000
+      ? logPts(c.activeTvl, CFG.wetActiveTvlMinUsd, 20_000, 10)
+      : Math.max(3, 10 - Math.log10(c.activeTvl / 50_000) * 6);
+  }
+  let stability = 0;
+  if (c.price30m !== null) {
+    const a = Math.abs(c.price30m);
+    stability += a <= 2 ? 8 : a <= 5 ? 6.5 : a <= 10 ? 4 : a <= 20 ? 1.5 : 0;
+  }
+  if (c.volatility30m !== null) {
+    const v = c.volatility30m;
+    stability += v <= 1 ? 7 : v <= 3 ? 5.5 : v <= 5 ? 3 : v <= 8 ? 1 : 0;
+  }
+  const parts = {
+    fee: Math.round(fee), volume: Math.round(volRatio),
+    tx: Math.round(tx), activeTvl: Math.round(active),
+    stabilitas: Math.round(stability),
+  };
+  const total = Math.max(0, Math.min(100,
+    Object.values(parts).reduce((a, b) => a + b, 0)));
+  return { total, parts };
+}
+export function wetPoolLabels(c) {
+  const printing = c.feeActiveTvl30mPct !== null &&
+    c.feeActiveTvl30mPct >= CFG.wetPrintingFeePct;
+  const sideways = c.price30m !== null && Math.abs(c.price30m) <= 5 &&
+    c.volatility30m !== null && c.volatility30m <= 3;
+  const label = printing && sideways ? "SIDEWAYS BASAH"
+    : printing ? "PRINTING" : sideways ? "SIDEWAYS" : "TRENDING";
+  return { printing, sideways, label };
+}
+export function rankWetPools(list, topN = CFG.wetDigestTopN) {
+  const universe = list.filter((c) =>
+    c.token && MINT_RE.test(c.token) && c.pool &&
+    NEW_POOL_TYPES.has(c.poolType) && c.pairSol === true &&
+    !isStableToken(c) &&
+    c.liq !== null && c.liq >= CFG.wetTvlMinUsd &&
+    c.activeTvl !== null && c.activeTvl >= CFG.wetActiveTvlMinUsd &&
+    c.vol30m !== null && c.vol30m >= CFG.wetVol30MinUsd &&
+    c.feeActiveTvl30mPct !== null);
+  const ranked = universe
+    .map((c) => ({ c, score: wetPoolScore(c), labels: wetPoolLabels(c) }))
+    .sort((a, b) => b.score.total - a.score.total ||
+      (b.c.feeActiveTvl30mPct || 0) - (a.c.feeActiveTvl30mPct || 0));
+  return { universe: universe.length, ranked: ranked.slice(0, topN),
+    printing: ranked.filter((r) => r.labels.printing).length };
+}
+export async function fetchWetPools(fetcher = fetchJson) {
+  const jobs = ["dlmm", "dlmm_pro"].map((poolType) => {
+    const filters = "pool_type=" + poolType + "&&volume>=" +
+      CFG.wetVol30MinUsd;
+    const url = "https://pool-discovery-api.datapi.meteora.ag/pools" +
+      "?page_size=200&timeframe=30m&category=trending&filter_by=" +
+      encodeURIComponent(filters);
+    return fetcher(url);
+  });
+  const settled = await Promise.allSettled(jobs);
+  const byPool = new Map();
+  let ok = 0;
+  for (const r of settled) {
+    if (r.status !== "fulfilled") continue;
+    ok++;
+    for (const p of (Array.isArray(r.value?.data) ? r.value.data : [])) {
+      if (!p || typeof p !== "object") continue;
+      const c = meteoraPool(p, "30m");
+      if (!c.token || !MINT_RE.test(c.token) || !c.pool) continue;
+      if (!byPool.has(c.pool)) byPool.set(c.pool, c);
+      else mergeCandidate(byPool.get(c.pool), c);
+    }
+  }
+  if (!ok) return null;
+  return [...byPool.values()];
+}
+const fmtWib = (nowMs) => new Intl.DateTimeFormat("id-ID", {
+  timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit",
+  hour12: false,
+}).format(new Date(nowMs)).replace(":", ".");
+export function wetDigestMessage(result, nowMs) {
+  const { universe, ranked, printing } = result;
+  const blocks = [
+    "<b>💧 POOL BASAH — TOP " + ranked.length + " · " +
+      fmtWib(nowMs) + " WIB</b>\n" +
+      "<i>DLMM/DLMM Pro pair SOL · TVL ≥ " + fmtUsd(CFG.wetTvlMinUsd) +
+      " · activeTVL ≥ " + fmtUsd(CFG.wetActiveTvlMinUsd) +
+      " · vol30 ≥ " + fmtUsd(CFG.wetVol30MinUsd) +
+      " · universe " + universe + " pool</i>",
+  ];
+  if (!ranked.length) {
+    blocks.push("Tidak ada pool yang memenuhi universe digest sekarang " +
+      "(TVL/activeTVL/volume30 di bawah ambang atau fee tidak terukur).");
+  } else {
+    if (!printing)
+      blocks.push("Belum ada yang printing (fee/activeTVL semua di bawah " +
+        CFG.wetPrintingFeePct + "%/30m); ini daftar teratas apa adanya.");
+    ranked.forEach((r, i) => {
+      const c = r.c;
+      const lines = [
+        (i + 1) + ". <b>" + escText(c.symbol, 24) + "-SOL</b> · skor <b>" +
+          r.score.total + "</b>/100 · <b>" + r.labels.label + "</b> · " +
+          poolTypeLabel(c),
+        bullet("fee/activeTVL " +
+          (c.feeActiveTvl30mPct !== null
+            ? c.feeActiveTvl30mPct.toFixed(4) + "%/30m" : "?") +
+          " · vol30 " + fmtUsd(c.vol30m) +
+          " · tx30 " + (c.tx30m ?? "?") +
+          " · harga30m " + fmtPct(c.price30m) +
+          " · volatilitas " +
+          (c.volatility30m !== null ? c.volatility30m.toFixed(2) : "?")),
+        bullet("TVL " + fmtUsd(c.liq) + " · activeTVL " +
+          fmtUsd(c.activeTvl) + " · mcap " + fmtUsd(c.mcap) +
+          " · bin step " + (c.binStep ?? "tidak terukur") +
+          " · " + linkLine([["Meteora",
+            "https://app.meteora.ag/dlmm/" + encodeURIComponent(c.pool)]])),
+      ];
+      if (i === 0)
+        lines.push(bullet("CA: <code>" + escHtml(c.token) + "</code>"));
+      blocks.push(lines.join("\n"));
+    });
+  }
+  blocks.push("⚠️ Digest info saja, bukan saran masuk. Pool basah yang " +
+    "lagi trending bisa dump; fee tinggi sering berarti harga bergerak keras.");
+  return fitMessage(blocks);
+}
+// Jadwal digest: belum pernah kirim (0) = belum jatuh tempo, tick
+// pertama memasang baseline waktu start; sesudah itu jatuh tempo
+// tiap interval dari kiriman terakhir di state.
+export const wetDigestDue = (lastSentAt, nowMs,
+  intervalMs = CFG.wetDigestIntervalMs) =>
+  intervalMs > 0 && lastSentAt > 0 && nowMs - lastSentAt >= intervalMs;
+export async function buildWetDigest(nowMs, fetcher = fetchJson) {
+  const pools = await fetchWetPools(fetcher);
+  if (pools === null) return null;
+  const result = rankWetPools(pools);
+  return { result, message: wetDigestMessage(result, nowMs) };
+}
+
 // --------------------------------------------------------------- Telegram
 // Teks polos dari pesan HTML untuk fallback: link dipertahankan sebagai
 // "Label: URL", tag lain dibuang, entity dikembalikan.
@@ -1905,6 +2074,14 @@ async function tick({ dryRun = false } = {}) {
     for (const c of npToSend)
       console.log("--- DRY-RUN alert new pool (tidak dikirim) ---\n" +
         newPoolMessage(c, c.npEv, nowMs));
+    try {
+      const digest = await buildWetDigest(nowMs);
+      console.log("--- DRY-RUN digest pool basah (tidak dikirim) ---\n" +
+        (digest ? digest.message : "digest tidak terukur: API Meteora gagal"));
+    } catch (e) {
+      console.log("--- DRY-RUN digest pool basah gagal: " +
+        String(e?.message || e).slice(0, 160));
+    }
     return r;
   }
   let sent = 0;
@@ -1932,12 +2109,44 @@ async function tick({ dryRun = false } = {}) {
         String(e?.message || e).slice(0, 200));
     }
   }
+  // 💧 Digest pool basah tiap interval. Belum pernah kirim:
+  // pasang baseline sekarang, kirim pertama satu interval lagi.
+  // Gagal fetch/kirim: jadwal tidak dimajukan, dicoba tick berikut.
+  if (!state.wetDigestLastSentAt) {
+    state.wetDigestLastSentAt = nowMs;
+    console.log("digest pool basah: baseline dipasang, kirim pertama " +
+      Math.round(CFG.wetDigestIntervalMs / 60000) + " mnt lagi");
+  } else if (wetDigestDue(state.wetDigestLastSentAt, nowMs)) {
+    try {
+      const digest = await buildWetDigest(nowMs);
+      if (!digest) {
+        console.error("digest pool basah gagal: API Meteora tidak menjawab");
+      } else {
+        await sendTelegram(digest.message);
+        state.wetDigestLastSentAt = nowMs;
+        sent++;
+        console.log("digest pool basah terkirim: universe " +
+          digest.result.universe + " pool, printing " +
+          digest.result.printing + ", teratas " +
+          (digest.result.ranked[0]
+            ? safeText(digest.result.ranked[0].c.symbol, 24) + " skor " +
+              digest.result.ranked[0].score.total
+            : "tidak ada"));
+      }
+    } catch (e) {
+      console.error("gagal kirim digest pool basah: " +
+        String(e?.message || e).slice(0, 200));
+    }
+  }
   for (const [k, v] of Object.entries(state.alerted))
     if (nowMs - v > CFG.cooldownMs * 4) delete state.alerted[k];
   for (const [k, v] of Object.entries(state.alertedNewPool))
     if (nowMs - v > CFG.newPoolCooldownMs * 4) delete state.alertedNewPool[k];
   state.ticks++;
-  state.tgOffset = Math.max(state.tgOffset || 0, loadState().tgOffset || 0);
+  const disk = loadState();
+  state.tgOffset = Math.max(state.tgOffset || 0, disk.tgOffset || 0);
+  state.wetDigestLastSentAt = Math.max(state.wetDigestLastSentAt || 0,
+    disk.wetDigestLastSentAt || 0);
   saveState(state);
   return { ...r, sent };
 }
@@ -2516,6 +2725,105 @@ async function selfTest() {
     await fetchMeteoraTokenPools(caSolc,
       async () => { throw new Error("HTTP 500"); }), null);
 
+  // 💧 Digest pool basah: skor, label, urutan, jadwal, format.
+  const wetPool = (symbol, over = {}) => {
+    const c = blankCandidate("WetToken" + symbol + "1111111111111111111111111");
+    Object.assign(c, {
+      symbol, pool: "WetPool" + symbol + "111111111111111111111111",
+      poolType: "dlmm", pairSol: true, liq: 30_000, activeTvl: 25_000,
+      vol30m: 15_000, tx30m: 400, feeActiveTvl30mPct: 0.3,
+      price30m: 1.5, volatility30m: 1.2, mcap: 300_000, binStep: 50,
+    }, over);
+    return c;
+  };
+  const wetSideways = wetPool("SIDE");
+  eq("digest label sideways basah",
+    wetPoolLabels(wetSideways).label, "SIDEWAYS BASAH");
+  eq("digest label printing trending",
+    wetPoolLabels(wetPool("MIRIN", { feeActiveTvl30mPct: 2.72,
+      price30m: 5.1, volatility30m: 6.99 })).label, "PRINTING");
+  eq("digest label sideways kering",
+    wetPoolLabels(wetPool("PENA", { feeActiveTvl30mPct: 0.073,
+      price30m: 0.4, volatility30m: 0.21 })).label, "SIDEWAYS");
+  eq("digest label trending kering",
+    wetPoolLabels(wetPool("DUMP", { feeActiveTvl30mPct: 0.05,
+      price30m: -18.9, volatility30m: 8.6 })).label, "TRENDING");
+  eq("digest skor fee besar lebih tinggi",
+    wetPoolScore(wetPool("A", { feeActiveTvl30mPct: 1.2 })).total >
+    wetPoolScore(wetPool("B", { feeActiveTvl30mPct: 0.05 })).total, true);
+  eq("digest skor sideways lebih tinggi dari trending ekstrem",
+    wetPoolScore(wetPool("A")).total >
+    wetPoolScore(wetPool("B", { price30m: -25, volatility30m: 9 })).total,
+    true);
+  eq("digest skor activeTVL raksasa tidak menang tanpa batas",
+    wetPoolScore(wetPool("A", { activeTvl: 25_000 })).parts.activeTvl >=
+    wetPoolScore(wetPool("B", { activeTvl: 5_000_000 })).parts.activeTvl,
+    true);
+  const wetList = [
+    wetPool("KERANG", { feeActiveTvl30mPct: 0.05 }),
+    wetPool("BASAH", { feeActiveTvl30mPct: 1.5 }),
+    wetPool("SEDANG", { feeActiveTvl30mPct: 0.3 }),
+    wetPool("KECUT", { liq: 5_000 }),
+    wetPool("SEPA", { vol30m: 1_000 }),
+    wetPool("BUKAN", { pairSol: false }),
+    wetPool("DAMM", { poolType: "damm_v2" }),
+    wetPool("PRX", { poolType: "dlmm_pro", feeActiveTvl30mPct: 0.8,
+      binStep: null }),
+  ];
+  const wetRanked = rankWetPools(wetList, 5);
+  eq("digest universe filter", wetRanked.universe, 4);
+  eq("digest urutan teratas paling basah",
+    wetRanked.ranked[0].c.symbol, "BASAH");
+  eq("digest printing terhitung", wetRanked.printing, 3);
+  eq("digest topN dibatasi", rankWetPools(wetList, 2).ranked.length, 2);
+  const wetMsg = wetDigestMessage(wetRanked, now);
+  eq("digest pesan judul", wetMsg.includes("💧 POOL BASAH — TOP 4"), true);
+  eq("digest pesan skor dan label",
+    wetMsg.includes("skor <b>") && wetMsg.includes("SIDEWAYS BASAH"), true);
+  eq("digest pesan fee tampil", wetMsg.includes("fee/activeTVL 1.5000%/30m"), true);
+  eq("digest pesan link meteora",
+    wetMsg.includes("https://app.meteora.ag/dlmm/WetPoolBASAH"), true);
+  eq("digest pesan CA teratas dalam code",
+    wetMsg.includes("<code>WetTokenBASAH"), true);
+  eq("digest pesan peringatan info saja",
+    wetMsg.includes("bukan saran masuk"), true);
+  eq("digest pesan di bawah 4000", wetMsg.length < 4000, true);
+  const dryRanked = rankWetPools(
+    [wetPool("PENA", { feeActiveTvl30mPct: 0.073, price30m: 0.4,
+      volatility30m: 0.21 })], 5);
+  eq("digest belum printing dinyatakan jujur",
+    wetDigestMessage(dryRanked, now).includes("Belum ada yang printing"),
+    true);
+  eq("digest universe kosong dinyatakan",
+    wetDigestMessage(rankWetPools([], 5), now)
+      .includes("Tidak ada pool yang memenuhi universe"), true);
+  eq("digest jadwal belum pernah kirim belum tempo",
+    wetDigestDue(0, now), false);
+  eq("digest jadwal sebelum interval belum tempo",
+    wetDigestDue(now, now + 29 * 60000), false);
+  eq("digest jadwal tepat interval tempo",
+    wetDigestDue(now, now + 30 * 60000), true);
+  eq("digest jadwal restart lewat interval tempo sekali",
+    wetDigestDue(now, now + 5 * 3600000), true);
+  const wetFetch = async (url) => {
+    const pro = url.includes(encodeURIComponent("pool_type=dlmm_pro"));
+    const row = (addr, type) => ({
+      pool_address: addr, pool_type: type, tvl: 30000, active_tvl: 25000,
+      volume: 15000, swap_count: 400, fee: 75, fee_active_tvl_ratio: 0.3,
+      pool_price_change_pct: 1.5, volatility: 1.2,
+      dlmm_params: type === "dlmm" ? { bin_step: 50 } : null,
+      token_x: { address: caSolc, symbol: "SOLC", market_cap: 600000 },
+      token_y: { address: SOL_MINT, symbol: "SOL" },
+    });
+    return { data: pro
+      ? [row("WetProPool111111111111111111111111111111", "dlmm_pro")]
+      : [row("WetDlmmPool11111111111111111111111111111", "dlmm")] };
+  };
+  const wetFetched = await fetchWetPools(wetFetch);
+  eq("digest fetch dlmm dan dlmm_pro", wetFetched.length, 2);
+  eq("digest fetch gagal semua null",
+    await fetchWetPools(async () => { throw new Error("HTTP 500"); }), null);
+
   eq("redact token telegram",
     redactUrl("https://api.telegram.org/bot123:RAHASIA/sendMessage"),
     "https://api.telegram.org/bot***/sendMessage");
@@ -2527,7 +2835,8 @@ async function selfTest() {
 const isMain = (process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) ||
   process.argv.slice(2).some((a) =>
-    ["--loop", "--dry-run", "dry-run", "self-test", "--check-ca"].includes(a));
+    ["--loop", "--dry-run", "dry-run", "self-test", "--check-ca",
+     "--wet-digest"].includes(a));
 if (isMain) {
   const arg = process.argv[2] || "";
   if (arg === "self-test") await selfTest();
@@ -2542,6 +2851,12 @@ if (isMain) {
       console.log(message);
     }
   }
+  else if (arg === "--wet-digest") {
+    const digest = await buildWetDigest(Date.now());
+    console.log(digest ? digest.message
+      : "digest tidak terukur: API Meteora gagal");
+    if (!digest) process.exitCode = 1;
+  }
   else if (arg === "--dry-run" || arg === "dry-run") await tick({ dryRun: true });
   else if (arg === "") {
     const lock = acquireLock();
@@ -2553,7 +2868,7 @@ if (isMain) {
     }
   } else {
     console.error("mode tidak dikenal: " + arg +
-      " (pakai --loop, --dry-run, --check-ca <CA>, self-test, atau tanpa argumen)");
+      " (pakai --loop, --dry-run, --check-ca <CA>, --wet-digest, self-test, atau tanpa argumen)");
     process.exitCode = 2;
   }
 }
