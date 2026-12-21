@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 🌿 Bot alert TRENCHES + 🆕 NEW POOL DLMM Solana -> Telegram.
+// 🌿 Bot alert TRENCHES + 🆕 NEW POOL DLMM/DLMM Pro Solana -> Telegram.
 //
 // Kriteria Mulyo (21 Des 2026): token trenches, terutama Meteora
 // DBC dan pool baru, pair token/SOL saja. Dinilai "relatif sehat"
@@ -340,12 +340,14 @@ async function fetchMeteora(poolType, category, timeframe, fetcher) {
     .map((p) => meteoraPool(p, timeframe))
     .filter((c) => c.token && MINT_RE.test(c.token) && !c.blacklisted);
 }
-// Pool DLMM benar-benar baru: category=new tanpa filter umur
-// mengembalikan 200 pool campuran umur; filter pool_created_at
-// membatasi ke jendela umur new pool. Terprobe live 21 Des 2026.
-async function fetchMeteoraNewDlmm(timeframe, fetcher) {
+// Pool DLMM/DLMM Pro benar-benar baru: category=new tanpa filter
+// umur mengembalikan 200 pool campuran umur; filter pool_created_at
+// membatasi ke jendela umur new pool. Terprobe live 21 Des 2026,
+// termasuk pool_type=dlmm_pro (dlmm_params kosong, bin step tidak
+// terukur untuk tipe itu).
+async function fetchMeteoraNewDlmm(timeframe, fetcher, poolType = "dlmm") {
   const since = Date.now() - CFG.newPoolAgeMaxMin * 60000;
-  const filters = "pool_type=dlmm&&pool_created_at>=" + since;
+  const filters = "pool_type=" + poolType + "&&pool_created_at>=" + since;
   const url = "https://pool-discovery-api.datapi.meteora.ag/pools?page_size=200" +
     "&timeframe=" + timeframe + "&category=new" +
     "&filter_by=" + encodeURIComponent(filters);
@@ -817,9 +819,12 @@ export function poolAgeMinOf(c, nowMs) {
   const t = c.poolCreatedAtMs ?? c.createdAtMs;
   return t ? (nowMs - t) / 60000 : null;
 }
+export const NEW_POOL_TYPES = new Set(["dlmm", "dlmm_pro"]);
+export const poolTypeLabel = (c) =>
+  c.poolType === "dlmm_pro" ? "DLMM Pro" : "DLMM";
 export function newPoolStage1Reject(c, nowMs) {
   if (!c.token || !MINT_RE.test(c.token) || !c.pool) return "token/pool tidak valid";
-  if (c.poolType !== "dlmm") return "bukan DLMM";
+  if (!NEW_POOL_TYPES.has(c.poolType)) return "bukan DLMM/DLMM Pro";
   if (c.token === SOL_MINT || isStableToken(c)) return "SOL/stable";
   if (c.pairSol !== true) return "pair bukan token/SOL";
   const age = poolAgeMinOf(c, nowMs);
@@ -877,7 +882,8 @@ export function newPoolRange(c) {
 export function evaluateNewPool(c, nowMs) {
   const rejects = [], cautions = [], reasons = [], missing = [];
   const age = poolAgeMinOf(c, nowMs);
-  if (c.poolType !== "dlmm") rejects.push("bukan pool DLMM");
+  if (!NEW_POOL_TYPES.has(c.poolType)) rejects.push("bukan pool DLMM/DLMM Pro");
+  else reasons.push("tipe pool " + poolTypeLabel(c));
   if (c.token === SOL_MINT || isStableToken(c))
     rejects.push("token SOL/stable");
   if (c.pairSol !== true) rejects.push("pair bukan token/SOL");
@@ -1031,7 +1037,7 @@ export function newPoolMessage(c, ev, nowMs) {
       " · freeze " + (c.freezeAuthority ? "AKTIF" : "No");
   const r = ev.range;
   const lines = [
-    "🆕 NEW POOL DLMM " + ev.label + " — SKOR " + ev.score.total +
+    "🆕 NEW POOL " + poolTypeLabel(c) + " " + ev.label + " — SKOR " + ev.score.total +
       "/100 — " + safeText(c.symbol, 32),
     "Skor: likuiditas " + p.likuiditas + "/20 · volume " + p.volume +
       "/20 · tx " + p.tx + "/15 · fee " + p.fee + "/15 · mcap " +
@@ -1041,8 +1047,9 @@ export function newPoolMessage(c, ev, nowMs) {
   if (ev.cautions.length)
     lines.push("Perlu hati-hati: " + ev.cautions.join("; "));
   lines.push(
-    "Pool umur " + (ev.ageMin?.toFixed(0) ?? "?") + " mnt · bin step " +
-      (c.binStep ?? "?") + " · likuiditas/TVL " + fmtUsd(c.liq) +
+    "Tipe pool " + poolTypeLabel(c) + " · pool umur " +
+      (ev.ageMin?.toFixed(0) ?? "?") + " mnt · bin step " +
+      (c.binStep ?? "tidak terukur") + " · likuiditas/TVL " + fmtUsd(c.liq) +
       " · activeTVL " + fmtUsd(c.activeTvl) + " · mcap " + fmtUsd(c.mcap),
     "Volume 5m " + fmtUsd(c.vol5m) + " / 30m " + fmtUsd(c.vol30m) +
       " · tx5m " + (c.tx5m ?? "?") +
@@ -1063,14 +1070,15 @@ export function newPoolMessage(c, ev, nowMs) {
       " · organic " + (c.organicScore?.toFixed(0) ?? "?"),
     "Authority: " + authority,
     "Saran range bid-ask SOL di bawah harga: -" + r.widthPct.toFixed(1) +
-      "%..0%" + (r.bins !== null ? " (~" + r.bins + " bin, plafon 69)" : "") +
+      "%..0%" + (r.bins !== null ? " (~" + r.bins + " bin, plafon 69)"
+        : " (bin step tidak terukur, lebar % saja)") +
       (r.vola !== null ? " dari volatilitas30m x6" : " (volatilitas tidak terukur, lebar default)"),
     "CA: " + c.token,
     "Pool: " + c.pool,
     "Meteora: https://app.meteora.ag/dlmm/" + encodeURIComponent(c.pool || ""),
     "DexScreener: https://dexscreener.com/solana/" + encodeURIComponent(c.pool || c.token),
     "GMGN: https://gmgn.ai/sol/token/" + encodeURIComponent(c.token),
-    "Sumber: Meteora new dlmm + data 30m per alamat pool + enrich Jupiter",
+    "Sumber: Meteora new dlmm/dlmm_pro + data 30m per alamat pool + enrich Jupiter",
     "Data masih kurang: " + (ev.missing.length ? ev.missing.join("; ") : "tidak ada"),
     "⚠️ Pool baru risiko tinggi: bisa rug/dump dalam menit. Saringan, bukan saran beli.",
   );
@@ -1105,8 +1113,10 @@ export async function scan(nowMs, fetcher = fetchJson) {
     ["meteora-dlmm-trending-5m", () => fetchMeteora("dlmm", "trending", "5m", fetcher)],
     ["meteora-damm_v2-new-1h", () => fetchMeteora("damm_v2", "new", "1h", fetcher)],
     ["meteora-dlmm-new-1h", () => fetchMeteora("dlmm", "new", "1h", fetcher)],
-    ["meteora-dlmm-newpool-1h", () => fetchMeteoraNewDlmm("1h", fetcher)],
-    ["meteora-dlmm-newpool-5m", () => fetchMeteoraNewDlmm("5m", fetcher)],
+    ["meteora-dlmm-newpool-1h", () => fetchMeteoraNewDlmm("1h", fetcher, "dlmm")],
+    ["meteora-dlmm-newpool-5m", () => fetchMeteoraNewDlmm("5m", fetcher, "dlmm")],
+    ["meteora-dlmm_pro-newpool-1h", () => fetchMeteoraNewDlmm("1h", fetcher, "dlmm_pro")],
+    ["meteora-dlmm_pro-newpool-5m", () => fetchMeteoraNewDlmm("5m", fetcher, "dlmm_pro")],
     ["gecko-new", () => fetchGecko("new_pools", fetcher)],
     ["gecko-trending", () => fetchGecko("trending_pools", fetcher)],
     ["dex-tokens", () => fetchDexTokens(fetcher)],
@@ -1124,8 +1134,7 @@ export async function scan(nowMs, fetcher = fetchJson) {
     discovery[name] = r.value.length;
     for (const c of r.value) {
       // Salinan per pool untuk tipe new pool, sebelum merge per token.
-      if ((name === "meteora-dlmm-newpool-5m" ||
-          name === "meteora-dlmm-newpool-1h") && c.pool) {
+      if (name.includes("-newpool-") && c.pool) {
         const copy = { ...c, sources: [...c.sources] };
         if (!newPoolByPool.has(c.pool)) newPoolByPool.set(c.pool, copy);
         else mergeCandidate(newPoolByPool.get(c.pool), copy);
@@ -1170,7 +1179,7 @@ export async function scan(nowMs, fetcher = fetchJson) {
     .slice()
     .sort((a, b) => b.ev.score.total - a.ev.score.total)[0] || null;
 
-  // 🆕 NEW POOL DLMM: dinilai per pool dari discovery new dlmm.
+  // 🆕 NEW POOL DLMM/DLMM Pro: dinilai per pool dari discovery new.
   const npAll = [...newPoolByPool.values()];
   const npStage1 = [];
   const npStage1Rejected = {};
@@ -1545,6 +1554,21 @@ function selfTest() {
   poolYoung.poolCreatedAtMs = now - 2 * 60000;
   eq("new pool umur 2 mnt tidak kena kriteria trenches",
     evaluateNewPool(poolYoung, now).label !== null, true);
+  const poolPro = goodPool();
+  poolPro.poolType = "dlmm_pro"; poolPro.dex = "meteora-dlmm-pro";
+  poolPro.binStep = null;
+  eq("new pool dlmm_pro stage1 lolos", newPoolStage1Reject(poolPro, now), null);
+  const evPro = evaluateNewPool(poolPro, now);
+  eq("new pool dlmm_pro lolos label", evPro.label !== null, true);
+  eq("new pool dlmm_pro alasan tipe",
+    evPro.reasons.some((x) => x.includes("tipe pool DLMM Pro")), true);
+  const poolProMsg = newPoolMessage(poolPro, evPro, now);
+  eq("pesan dlmm_pro judul", poolProMsg.startsWith(
+    "🆕 NEW POOL DLMM Pro " + evPro.label + " — SKOR "), true);
+  eq("pesan dlmm_pro bin step tidak terukur",
+    poolProMsg.includes("bin step tidak terukur"), true);
+  eq("pesan dlmm_pro range tanpa bin karangan",
+    poolProMsg.includes("lebar % saja") && !poolProMsg.includes("~"), true);
   const range = newPoolRange(goodPool());
   eq("range bins plafon 69", range.bins <= 69, true);
   eq("range lebar dari volatilitas", Math.round(range.widthPct), 18);
