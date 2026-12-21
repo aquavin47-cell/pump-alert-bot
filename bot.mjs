@@ -948,8 +948,44 @@ export function evaluateNewPool(c, nowMs) {
 }
 
 // ------------------------------------------------------------------ pesan
+// Format Telegram parse_mode HTML: judul/section bold, bullet per baris,
+// CA dan Pool dalam <code> agar gampang disalin, link jadi teks tautan.
+// Semua teks dinamis di-escape agar simbol aneh tidak merusak pesan.
 const safeText = (v, max = 40) =>
   String(v ?? "?").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max) || "?";
+export const escHtml = (v) => String(v ?? "")
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+  .replace(/"/g, "&quot;");
+const escText = (v, max = 40) => escHtml(safeText(v, max));
+const bullet = (text) => "• " + text;
+const bullets = (items) => items.map((x) => bullet(escHtml(x))).join("\n");
+const section = (title, body) => "<b>" + title + "</b>\n" + body;
+const linkLine = (links) => links
+  .map(([label, url]) => '<a href="' + escHtml(url) + '">' + label + "</a>")
+  .join(" · ");
+// Jaga pesan < 4000 karakter tanpa memotong di tengah tag: tiap blok
+// tag-nya tertutup sendiri, jadi pemotongan hanya membuang bullet/blok utuh.
+function fitMessage(blocks) {
+  const arr = [...blocks];
+  const joined = () => arr.join("\n\n");
+  while (joined().length > 3950) {
+    const idx = arr.findIndex((b) => b.startsWith("<b>Kenapa lolos</b>") ||
+      b.startsWith("<b>Hati-hati</b>"));
+    if (idx < 0) break;
+    const lines = arr[idx].split("\n");
+    const hasNote = lines[lines.length - 1].includes("dipotong");
+    if (lines.length - 1 - (hasNote ? 1 : 0) <= 1) {
+      arr.splice(idx, 1); continue;
+    }
+    lines.splice(lines.length - (hasNote ? 2 : 1), 1);
+    if (!hasNote) lines.push("• …(sebagian dipotong agar muat)");
+    arr[idx] = lines.join("\n");
+  }
+  while (joined().length > 3950 && arr.length > 3)
+    arr.splice(arr.length - 2, 1);
+  return joined();
+}
+
 export function alertMessage(c, ev, nowMs) {
   const icon = ev.verdict === "Relatif Sehat" ? "🟢" : "🟡";
   const p = ev.score.parts;
@@ -967,66 +1003,78 @@ export function alertMessage(c, ev, nowMs) {
         : "tidak terukur dari API")
     : "Progress DBC: bukan token DBC" +
       (c.launchpad ? " (launchpad " + safeText(c.launchpad, 24) + ")" : "");
-  const lines = [
-    icon + " TRENCHES " + ev.verdict.toUpperCase() + " — SKOR " +
-      ev.score.total + "/100 — " + safeText(c.symbol, 32),
-    "Skor: likuiditas " + p.likuiditas + "/20 · mcap " + p.mcap +
+  const blocks = [
+    "<b>" + icon + " TRENCHES — " + escHtml(ev.verdict.toUpperCase()) +
+      " · SKOR " + ev.score.total + "/100 · " + escText(c.symbol, 32) + "</b>\n" +
+      "<i>Skor: likuiditas " + p.likuiditas + "/20 · mcap " + p.mcap +
       "/15 · volume " + p.volume + "/20 · tx " + p.tx +
       "/10 · umur/progress " + p.umurProgress + "/10 · holder " +
-      p.holder + "/15 · organik " + p.organik + "/10",
-    "Saran: " + ev.suggestion +
-      " (relatif sehat = risiko rug lebih rendah, BUKAN aman 100%)",
-    "Alasan: " + (ev.reasons.join("; ") || "-"),
+      p.holder + "/15 · organik " + p.organik + "/10</i>",
+    section("Saran", bullet(escHtml(ev.suggestion) +
+      " — relatif sehat = risiko rug lebih rendah, BUKAN aman 100%")),
+    section("Kenapa lolos", bullets(ev.reasons.length ? ev.reasons : ["-"])),
   ];
   if (ev.cautions.length)
-    lines.push("Perlu hati-hati: " + ev.cautions.join("; "));
-  lines.push(
-    "Data kunci: likuiditas " + fmtUsd(c.liq) + " · mcap " + fmtUsd(c.mcap) +
-      " · volume 5m " + fmtUsd(c.vol5m) + " / 1j " + fmtUsd(c.vol1h) +
-      " · tx 5m " + (c.tx5m ?? "?") +
-      (c.buys5m !== null && c.sells5m !== null
-        ? " (buy " + c.buys5m + " / sell " + c.sells5m + ")" : ""),
-    "Pair age " + fmtAgeMin(ev.ageMin) + " · harga 5m " + fmtPct(c.price5m) +
-      " / 1j " + fmtPct(c.price1h) + " · dex " + safeText(c.dex, 24),
-    dbcLine,
-    "Authority: " + authority,
-    "Top holders " + (c.topHoldersPct?.toFixed(1) ?? "?") + "% (" +
-      safeText(c.topHoldersSource || "sumber tidak diketahui", 48) +
-      "; API tidak menyatakan jumlah holder-nya, bukan klaim top10)" +
-      " · holders " + (c.holders ?? "?") +
-      " · dev " + (c.devPct?.toFixed(2) ?? "?") + "%" +
-      " · bots " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
-      " · organic " + (c.organicScore?.toFixed(0) ?? "?"),
-    "Bundler: " + (c.bundlerHoldPct !== null
-        ? "pegang " + c.bundlerHoldPct.toFixed(1) + "% supply (ATH)" +
-          (c.bundlerCount !== null ? ", " + c.bundlerCount + " bundle" : "")
-        : "tidak terukur") +
-      " · sniper: " + (c.sniperPct !== null
-        ? c.sniperPct.toFixed(1) + "%"
-        : c.sniperCount !== null ? c.sniperCount + " wallet"
-        : "tidak terukur dari API yang dipakai") +
-      " · insider: " + (c.insiderPct?.toFixed(1) ?? "tidak terukur") +
-      (c.insiderPct !== null ? "%" : ""),
-    "Red flag dicek: likuiditas vs volume, konsentrasi holder, " +
-      "bundler/sniper, vertikal-lalu-dump, aktivitas organik, bots/dev.",
-    "CA: " + c.token,
+    blocks.push(section("Hati-hati", bullets(ev.cautions)));
+  blocks.push(
+    section("Data kunci", [
+      bullet("Likuiditas: " + fmtUsd(c.liq) + " · Mcap: " + fmtUsd(c.mcap)),
+      bullet("Volume: 5m " + fmtUsd(c.vol5m) + " / 1j " + fmtUsd(c.vol1h)),
+      bullet("Transaksi 5m: " + (c.tx5m ?? "?") +
+        (c.buys5m !== null && c.sells5m !== null
+          ? " (buy " + c.buys5m + " / sell " + c.sells5m + ")" : "")),
+      bullet("Pair age: " + fmtAgeMin(ev.ageMin) + " · Dex: " +
+        escText(c.dex, 24)),
+      bullet("Harga: 5m " + fmtPct(c.price5m) + " / 1j " + fmtPct(c.price1h)),
+      bullet(escHtml(dbcLine)),
+    ].join("\n")),
+    section("Keamanan", [
+      bullet("Authority: " + authority),
+      bullet("Top holders: " + (c.topHoldersPct?.toFixed(1) ?? "?") + "% (" +
+        escText(c.topHoldersSource || "sumber tidak diketahui", 48) +
+        "; API tidak menyatakan jumlah holder-nya, bukan klaim top10)"),
+      bullet("Holders: " + (c.holders ?? "?") +
+        " · Dev: " + (c.devPct?.toFixed(2) ?? "?") + "%" +
+        " · Bots: " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
+        " · Organic: " + (c.organicScore?.toFixed(0) ?? "?")),
+      bullet("Bundler: " + (c.bundlerHoldPct !== null
+          ? "pegang " + c.bundlerHoldPct.toFixed(1) + "% supply (ATH)" +
+            (c.bundlerCount !== null ? ", " + c.bundlerCount + " bundle" : "")
+          : "tidak terukur") +
+        " · Sniper: " + (c.sniperPct !== null
+          ? c.sniperPct.toFixed(1) + "%"
+          : c.sniperCount !== null ? c.sniperCount + " wallet"
+          : "tidak terukur dari API yang dipakai") +
+        " · Insider: " + (c.insiderPct?.toFixed(1) ?? "tidak terukur") +
+        (c.insiderPct !== null ? "%" : "")),
+      bullet("Red flag dicek: likuiditas vs volume, konsentrasi holder, " +
+        "bundler/sniper, vertikal-lalu-dump, aktivitas organik, bots/dev."),
+    ].join("\n")),
+    section("CA / Pool", [
+      bullet("CA: <code>" + escHtml(c.token) + "</code>"),
+      ...(c.pool ? [bullet("Pool: <code>" + escHtml(c.pool) + "</code>")] : []),
+    ].join("\n")),
   );
-  if (c.pool) lines.push("Pool: " + c.pool);
-  lines.push(
-    "DexScreener: https://dexscreener.com/solana/" +
-      encodeURIComponent(c.pool || c.token),
-    "GMGN: https://gmgn.ai/sol/token/" + encodeURIComponent(c.token),
-  );
-  if (String(c.dex || "").startsWith("meteora"))
-    lines.push("Meteora: https://app.meteora.ag/" +
+  const links = [
+    ["DexScreener", "https://dexscreener.com/solana/" +
+      encodeURIComponent(c.pool || c.token)],
+    ["GMGN", "https://gmgn.ai/sol/token/" + encodeURIComponent(c.token)],
+  ];
+  if (String(c.dex || "").startsWith("meteora") && c.pool)
+    links.push(["Meteora", "https://app.meteora.ag/" +
       (String(c.dex).includes("dlmm") ? "dlmm/" : "pools/") +
-      encodeURIComponent(c.pool || ""));
-  lines.push(
-    "Sumber: " + c.sources.join("+") + " + enrich DexScreener/Jupiter",
-    "Data masih kurang: " + (ev.missing.length ? ev.missing.join("; ") : "tidak ada"),
+      encodeURIComponent(c.pool)]);
+  blocks.push(
+    section("Link", linkLine(links)),
+    section("Sumber &amp; data kurang", [
+      bullet("Sumber: " + escHtml(c.sources.join("+")) +
+        " + enrich DexScreener/Jupiter"),
+      bullet("Data masih kurang: " +
+        escHtml(ev.missing.length ? ev.missing.join("; ") : "tidak ada")),
+    ].join("\n")),
     "⚠️ Saringan trenches, bukan saran beli. Token baru bisa rug walau lolos.",
   );
-  return lines.join("\n").slice(0, 4000);
+  return fitMessage(blocks);
 }
 
 export function newPoolMessage(c, ev, nowMs) {
@@ -1036,69 +1084,107 @@ export function newPoolMessage(c, ev, nowMs) {
     : "mint " + (c.mintAuthority ? "AKTIF" : "No") +
       " · freeze " + (c.freezeAuthority ? "AKTIF" : "No");
   const r = ev.range;
-  const lines = [
-    "🆕 NEW POOL " + poolTypeLabel(c) + " " + ev.label + " — SKOR " + ev.score.total +
-      "/100 — " + safeText(c.symbol, 32),
-    "Skor: likuiditas " + p.likuiditas + "/20 · volume " + p.volume +
+  const blocks = [
+    "<b>🆕 NEW POOL " + poolTypeLabel(c) + " — " + escHtml(ev.label) +
+      " · SKOR " + ev.score.total + "/100 · " + escText(c.symbol, 32) + "</b>\n" +
+      "<i>Skor: likuiditas " + p.likuiditas + "/20 · volume " + p.volume +
       "/20 · tx " + p.tx + "/15 · fee " + p.fee + "/15 · mcap " +
-      p.mcap + "/10 · keamanan " + p.keamanan + "/20",
-    "Alasan: " + (ev.reasons.join("; ") || "-"),
+      p.mcap + "/10 · keamanan " + p.keamanan + "/20</i>",
+    section("Kenapa lolos", bullets(ev.reasons.length ? ev.reasons : ["-"])),
   ];
   if (ev.cautions.length)
-    lines.push("Perlu hati-hati: " + ev.cautions.join("; "));
-  lines.push(
-    "Tipe pool " + poolTypeLabel(c) + " · pool umur " +
-      (ev.ageMin?.toFixed(0) ?? "?") + " mnt · bin step " +
-      (c.binStep ?? "tidak terukur") + " · likuiditas/TVL " + fmtUsd(c.liq) +
-      " · activeTVL " + fmtUsd(c.activeTvl) + " · mcap " + fmtUsd(c.mcap),
-    "Volume 5m " + fmtUsd(c.vol5m) + " / 30m " + fmtUsd(c.vol30m) +
-      " · tx5m " + (c.tx5m ?? "?") +
-      (c.tx30m !== null ? " · tx30m " + c.tx30m : "") +
-      " · fee/activeTVL " +
-      (c.feeActiveTvl30mPct !== null
-        ? c.feeActiveTvl30mPct.toFixed(4) + "%/30m" : "?") +
-      (c.fee30mUsd !== null ? " (fee 30m " + fmtUsd(c.fee30mUsd) + ")" : ""),
-    "Harga " + (c.priceUsd !== null ? "$" + c.priceUsd.toPrecision(4) : "?") +
-      " · 5m " + fmtPct(c.price5m) + " / 30m " + fmtPct(c.price30m) +
-      " · volatilitas30m " +
-      (c.volatility30m !== null ? c.volatility30m.toFixed(2) : "?"),
-    "Holders " + (c.holders ?? "?") + " · top holders " +
-      (c.topHoldersPct?.toFixed(1) ?? "?") + "% (" +
-      safeText(c.topHoldersSource || "sumber tidak diketahui", 48) + ")" +
-      " · dev " + (c.devPct?.toFixed(2) ?? "?") + "%" +
-      " · bots " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
-      " · organic " + (c.organicScore?.toFixed(0) ?? "?"),
-    "Authority: " + authority,
-    "Saran range bid-ask SOL di bawah harga: -" + r.widthPct.toFixed(1) +
-      "%..0%" + (r.bins !== null ? " (~" + r.bins + " bin, plafon 69)"
+    blocks.push(section("Hati-hati", bullets(ev.cautions)));
+  blocks.push(
+    section("Data kunci", [
+      bullet("Tipe pool: " + poolTypeLabel(c) + " · Umur pool: " +
+        (ev.ageMin?.toFixed(0) ?? "?") + " mnt · Bin step: " +
+        (c.binStep ?? "tidak terukur")),
+      bullet("Likuiditas/TVL: " + fmtUsd(c.liq) +
+        " · ActiveTVL: " + fmtUsd(c.activeTvl) + " · Mcap: " + fmtUsd(c.mcap)),
+      bullet("Volume: 5m " + fmtUsd(c.vol5m) + " / 30m " + fmtUsd(c.vol30m)),
+      bullet("Transaksi: 5m " + (c.tx5m ?? "?") +
+        (c.tx30m !== null ? " · 30m " + c.tx30m : "")),
+      bullet("Fee/activeTVL: " +
+        (c.feeActiveTvl30mPct !== null
+          ? c.feeActiveTvl30mPct.toFixed(4) + "%/30m" : "?") +
+        (c.fee30mUsd !== null ? " (fee 30m " + fmtUsd(c.fee30mUsd) + ")" : "")),
+      bullet("Harga: " + (c.priceUsd !== null ? "$" + c.priceUsd.toPrecision(4) : "?") +
+        " · 5m " + fmtPct(c.price5m) + " / 30m " + fmtPct(c.price30m) +
+        " · Volatilitas30m: " +
+        (c.volatility30m !== null ? c.volatility30m.toFixed(2) : "?")),
+    ].join("\n")),
+    section("Keamanan", [
+      bullet("Authority: " + authority),
+      bullet("Top holders: " + (c.topHoldersPct?.toFixed(1) ?? "?") + "% (" +
+        escText(c.topHoldersSource || "sumber tidak diketahui", 48) + ")"),
+      bullet("Holders: " + (c.holders ?? "?") +
+        " · Dev: " + (c.devPct?.toFixed(2) ?? "?") + "%" +
+        " · Bots: " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
+        " · Organic: " + (c.organicScore?.toFixed(0) ?? "?")),
+    ].join("\n")),
+    section("Saran range", bullet(
+      "Bid-ask SOL di bawah harga: -" + r.widthPct.toFixed(1) + "%..0%" +
+      (r.bins !== null ? " (~" + r.bins + " bin, plafon 69)"
         : " (bin step tidak terukur, lebar % saja)") +
-      (r.vola !== null ? " dari volatilitas30m x6" : " (volatilitas tidak terukur, lebar default)"),
-    "CA: " + c.token,
-    "Pool: " + c.pool,
-    "Meteora: https://app.meteora.ag/dlmm/" + encodeURIComponent(c.pool || ""),
-    "DexScreener: https://dexscreener.com/solana/" + encodeURIComponent(c.pool || c.token),
-    "GMGN: https://gmgn.ai/sol/token/" + encodeURIComponent(c.token),
-    "Sumber: Meteora new dlmm/dlmm_pro + data 30m per alamat pool + enrich Jupiter",
-    "Data masih kurang: " + (ev.missing.length ? ev.missing.join("; ") : "tidak ada"),
+      (r.vola !== null ? ", dari volatilitas30m x6"
+        : " (volatilitas tidak terukur, lebar default)"))),
+    section("CA / Pool", [
+      bullet("CA: <code>" + escHtml(c.token) + "</code>"),
+      bullet("Pool: <code>" + escHtml(c.pool) + "</code>"),
+    ].join("\n")),
+    section("Link", linkLine([
+      ["DexScreener", "https://dexscreener.com/solana/" +
+        encodeURIComponent(c.pool || c.token)],
+      ["GMGN", "https://gmgn.ai/sol/token/" + encodeURIComponent(c.token)],
+      ["Meteora", "https://app.meteora.ag/dlmm/" + encodeURIComponent(c.pool || "")],
+    ])),
+    section("Sumber &amp; data kurang", [
+      bullet("Sumber: Meteora new dlmm/dlmm_pro + data 30m per alamat pool + enrich Jupiter"),
+      bullet("Data masih kurang: " +
+        escHtml(ev.missing.length ? ev.missing.join("; ") : "tidak ada")),
+    ].join("\n")),
     "⚠️ Pool baru risiko tinggi: bisa rug/dump dalam menit. Saringan, bukan saran beli.",
   );
-  return lines.join("\n").slice(0, 4000);
+  return fitMessage(blocks);
 }
 
 // --------------------------------------------------------------- Telegram
-async function sendTelegram(text, fetcher = fetch) {
-  if (!TG_TOKEN || !TG_CHAT) throw new Error("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID belum diisi");
+// Teks polos dari pesan HTML untuk fallback: link dipertahankan sebagai
+// "Label: URL", tag lain dibuang, entity dikembalikan.
+export function stripHtml(html) {
+  return String(html)
+    .replace(/<a href="([^"]*)">([^<]*)<\/a>/g, "$2: $1")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+}
+async function postTelegram(payload, fetcher, token) {
+  return fetcher("https://api.telegram.org/bot" + token + "/sendMessage", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000),
+  });
+}
+async function sendTelegram(text, fetcher = fetch, token = TG_TOKEN, chat = TG_CHAT) {
+  if (!token || !chat) throw new Error("TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID belum diisi");
   let lastErr = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetcher("https://api.telegram.org/bot" + TG_TOKEN + "/sendMessage", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ chat_id: TG_CHAT, text, disable_web_page_preview: true }),
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!res.ok) throw new Error("Telegram HTTP " + res.status);
-      return true;
+      const res = await postTelegram(
+        { chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true },
+        fetcher, token);
+      if (res.ok) return true;
+      if (res.status === 400) {
+        // Telegram menolak HTML-nya: kirim ulang teks polos agar notif
+        // tidak hilang.
+        const plain = await postTelegram(
+          { chat_id: chat, text: stripHtml(text), disable_web_page_preview: true },
+          fetcher, token);
+        if (plain.ok) return true;
+        throw new Error("Telegram HTTP " + plain.status + " (fallback polos)");
+      }
+      throw new Error("Telegram HTTP " + res.status);
     } catch (e) { lastErr = e; await sleep(1000); }
   }
   throw lastErr;
@@ -1343,7 +1429,7 @@ async function loop() {
 }
 
 // -------------------------------------------------------------- self-test
-function selfTest() {
+async function selfTest() {
   let pass = 0, fail = 0;
   const eq = (name, got, want) => {
     if (got === want) pass++;
@@ -1495,13 +1581,13 @@ function selfTest() {
   eq("stage1 kandidat bagus lolos", stage1Reject(good(), now), null);
   const msg = alertMessage(good(), evGood, now);
   eq("pesan judul kesimpulan+skor",
-    msg.startsWith("🟢 TRENCHES RELATIF SEHAT — SKOR " + evGood.score.total + "/100"), true);
+    msg.startsWith("<b>🟢 TRENCHES — RELATIF SEHAT · SKOR " + evGood.score.total + "/100"), true);
   eq("pesan bukan aman 100%", msg.includes("BUKAN aman 100%"), true);
   eq("pesan progress DBC", msg.includes("Progress DBC: 55.0%"), true);
   eq("pesan top holders bukan klaim top10",
     msg.includes("bukan klaim top10"), true);
   eq("pesan data kurang", msg.includes("Data masih kurang:"), true);
-  eq("pesan saran", msg.includes("Saran: Bisa dipantau"), true);
+  eq("pesan saran", msg.includes("<b>Saran</b>") && msg.includes("Bisa dipantau"), true);
   const st = { alerted: { [good().token]: now - 1000 } };
   eq("cooldown aktif", inCooldown(st, good(), now), true);
   eq("cooldown lewat", inCooldown(st, good(), now + CFG.cooldownMs + 1), false);
@@ -1564,7 +1650,7 @@ function selfTest() {
     evPro.reasons.some((x) => x.includes("tipe pool DLMM Pro")), true);
   const poolProMsg = newPoolMessage(poolPro, evPro, now);
   eq("pesan dlmm_pro judul", poolProMsg.startsWith(
-    "🆕 NEW POOL DLMM Pro " + evPro.label + " — SKOR "), true);
+    "<b>🆕 NEW POOL DLMM Pro — " + evPro.label + " · SKOR "), true);
   eq("pesan dlmm_pro bin step tidak terukur",
     poolProMsg.includes("bin step tidak terukur"), true);
   eq("pesan dlmm_pro range tanpa bin karangan",
@@ -1574,11 +1660,11 @@ function selfTest() {
   eq("range lebar dari volatilitas", Math.round(range.widthPct), 18);
   const poolMsg = newPoolMessage(goodPool(), evPool, now);
   eq("pesan new pool judul", poolMsg.startsWith(
-    "🆕 NEW POOL DLMM KUAT — SKOR " + evPool.score.total + "/100"), true);
+    "<b>🆕 NEW POOL DLMM — KUAT · SKOR " + evPool.score.total + "/100"), true);
   eq("pesan new pool risiko tinggi", poolMsg.includes("Pool baru risiko tinggi"), true);
-  eq("pesan new pool bin step", poolMsg.includes("bin step 50"), true);
-  eq("pesan new pool range", poolMsg.includes("range bid-ask"), true);
-  eq("pesan new pool fee", poolMsg.includes("fee/activeTVL 0.3000%/30m"), true);
+  eq("pesan new pool bin step", poolMsg.includes("Bin step: 50"), true);
+  eq("pesan new pool range", poolMsg.includes("<b>Saran range</b>") && poolMsg.includes("Bid-ask SOL"), true);
+  eq("pesan new pool fee", poolMsg.includes("Fee/activeTVL: 0.3000%/30m"), true);
   const stPool = { alertedNewPool: { [goodPool().pool]: now - 1000 } };
   eq("cooldown new pool aktif", inCooldownNewPool(stPool, goodPool(), now), true);
   eq("cooldown new pool lewat",
@@ -1600,6 +1686,57 @@ function selfTest() {
   eq("meteora 30m fee ratio", met30.feeActiveTvl30mPct, 0.32);
   eq("meteora 30m poolType", met30.poolType, "dlmm");
 
+  // Format HTML: escape, code CA/pool, link teks, section, bullet.
+  const evil = good();
+  evil.symbol = 'A<B>&"C';
+  const evilMsg = alertMessage(evil, evGood, now);
+  eq("pesan escape simbol", evilMsg.includes("A&lt;B&gt;&amp;&quot;C") &&
+    !evilMsg.includes("A<B>"), true);
+  eq("pesan CA dalam code",
+    msg.includes("<code>" + good().token + "</code>"), true);
+  eq("pesan link jadi teks tautan",
+    msg.includes(">DexScreener</a>") && msg.includes(">GMGN</a>") &&
+    !msg.includes("DexScreener: https://"), true);
+  eq("pesan section dan bullet",
+    msg.includes("<b>Kenapa lolos</b>\n• ") &&
+    msg.includes("<b>Data kunci</b>") && msg.includes("<b>Keamanan</b>"), true);
+  eq("pesan new pool pool dalam code",
+    poolMsg.includes("<code>" + goodPool().pool + "</code>"), true);
+  const longEv = { ...evGood,
+    reasons: Array.from({ length: 40 }, (_, i) => "alasan " + i + " " + "x".repeat(180)),
+    cautions: Array.from({ length: 20 }, (_, i) => "hati-hati " + i + " " + "y".repeat(180)) };
+  const longMsg = alertMessage(good(), longEv, now);
+  const countTag = (t, tag) => t.split(tag).length - 1;
+  eq("pesan panjang tetap <4000", longMsg.length < 4000, true);
+  eq("pesan panjang tag tertutup",
+    countTag(longMsg, "<b>") === countTag(longMsg, "</b>") &&
+    countTag(longMsg, "<code>") === countTag(longMsg, "</code>") &&
+    countTag(longMsg, "<a ") === countTag(longMsg, "</a>"), true);
+  eq("stripHtml link dipertahankan",
+    stripHtml('<b>X</b> <a href="https://a.b/c">DexScreener</a> &lt;tag&gt;'),
+    "X DexScreener: https://a.b/c <tag>");
+  // sendTelegram: parse_mode HTML, fallback polos bila HTTP 400.
+  const sentBodies = [];
+  const fakeFetch400 = async (url, opts) => {
+    sentBodies.push(JSON.parse(opts.body));
+    return sentBodies.length === 1 ? { ok: false, status: 400 } : { ok: true, status: 200 };
+  };
+  eq("telegram fallback 400 terkirim",
+    await sendTelegram(msg, fakeFetch400, "token-uji", "chat-uji"), true);
+  eq("telegram kirim pertama HTML", sentBodies[0].parse_mode, "HTML");
+  eq("telegram fallback tanpa parse_mode", sentBodies[1].parse_mode, undefined);
+  eq("telegram fallback teks polos",
+    !sentBodies[1].text.includes("<b>") &&
+    sentBodies[1].text.includes("DexScreener: https://dexscreener.com/solana/"), true);
+  const okBodies = [];
+  const fakeFetchOk = async (url, opts) => {
+    okBodies.push(JSON.parse(opts.body));
+    return { ok: true, status: 200 };
+  };
+  eq("telegram HTML sukses sekali kirim",
+    await sendTelegram(poolMsg, fakeFetchOk, "token-uji", "chat-uji") &&
+    okBodies.length === 1 && okBodies[0].parse_mode === "HTML", true);
+
   eq("redact token telegram",
     redactUrl("https://api.telegram.org/bot123:RAHASIA/sendMessage"),
     "https://api.telegram.org/bot***/sendMessage");
@@ -1614,7 +1751,7 @@ const isMain = (process.argv[1] &&
     ["--loop", "--dry-run", "dry-run", "self-test"].includes(a));
 if (isMain) {
   const arg = process.argv[2] || "";
-  if (arg === "self-test") selfTest();
+  if (arg === "self-test") await selfTest();
   else if (arg === "--loop") await loop();
   else if (arg === "--dry-run" || arg === "dry-run") await tick({ dryRun: true });
   else if (arg === "") {
