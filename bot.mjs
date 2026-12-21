@@ -21,6 +21,8 @@
 // - Jupiter datapi assets: launchpad (met-dbc/pump.fun),
 //   bondingCurve % (progress DBC), audit authority/top holders/
 //   dev/bots/bundler/sniper/insider, organic score, holders.
+// - RugCheck summary: skor + risiko; level danger ditolak,
+//   warn jadi hati-hati, gagal fetch dinyatakan tidak terukur.
 // - GMGN rank hanya bila GMGN_API_KEY ada (sniper/bundler);
 //   tanpa key dan tanpa field Jupiter, sniper dinyatakan tidak
 //   terukur, tidak dikarang.
@@ -244,6 +246,9 @@ export function blankCandidate(token) {
     launchpad: null, bondingCurvePct: null, graduatedPool: null,
     bundlerHoldPct: null, bundlerCount: null,
     sniperPct: null, sniperCount: null, insiderPct: null,
+    // RugCheck summary: risks null = belum/gagal terukur.
+    rugScore: null, rugRisks: null, rugLpLockedPct: null,
+    rugFailed: false,
     // Pool DLMM (tipe 🆕 new pool)
     poolType: null, binStep: null, activeTvl: null,
     vol30m: null, tx30m: null, fee30mUsd: null,
@@ -559,6 +564,43 @@ async function fetchJupiter(c, fetcher) {
   } catch { c.jupEnrichFailed = true; }
   return c;
 }
+export function applyRugCheck(c, data) {
+  if (!data || typeof data !== "object" || !Array.isArray(data.risks))
+    throw new Error("respons RugCheck tidak dikenal");
+  c.rugScore = num(data.score_normalised);
+  c.rugRisks = data.risks
+    .filter((r) => r && typeof r === "object")
+    .map((r) => ({
+      name: String(r.name || "risiko tanpa nama").slice(0, 80),
+      level: String(r.level || "tidak diketahui").toLowerCase(),
+    }));
+  c.rugLpLockedPct = num(data.lpLockedPct);
+  c.rugFailed = false;
+  return c;
+}
+export async function fetchRugCheck(c, fetcher) {
+  try {
+    const data = await fetcher(
+      "https://api.rugcheck.xyz/v1/tokens/" +
+      encodeURIComponent(c.token) + "/report/summary", {}, 12000);
+    applyRugCheck(c, data);
+  } catch { c.rugFailed = true; }
+  return c;
+}
+// Gate RugCheck: danger = tolak, warn = hati-hati, tidak terukur
+// dinyatakan apa adanya. Skor tidak mengubah skor alert.
+function rugCheckGate(c, rejects, cautions, missing) {
+  if (!Array.isArray(c.rugRisks)) {
+    cautions.push("RugCheck tidak terukur");
+    missing.push("RugCheck");
+    return;
+  }
+  for (const r of c.rugRisks) {
+    if (r.level === "danger") rejects.push("RugCheck danger: " + r.name);
+    else if (r.level === "warn") cautions.push("RugCheck warn: " + r.name);
+    else cautions.push("RugCheck " + r.level + ": " + r.name);
+  }
+}
 async function enrich(c, fetcher) {
   const jobs = [
     fetcher("https://api.dexscreener.com/token-pairs/v1/solana/" +
@@ -566,6 +608,7 @@ async function enrich(c, fetcher) {
       .then((pairs) => applyDexPair(c, dexBestSolPair(pairs, c.token)))
       .catch(() => { c.dexEnrichFailed = true; }),
     fetchJupiter(c, fetcher),
+    fetchRugCheck(c, fetcher),
   ];
   await Promise.all(jobs);
   return c;
@@ -576,6 +619,7 @@ async function enrich(c, fetcher) {
 async function enrichNewPool(c, fetcher) {
   await Promise.all([
     fetchJupiter(c, fetcher),
+    fetchRugCheck(c, fetcher),
     fetchMeteoraPool30m(c.pool, fetcher)
       .then((src) => applyMeteora30m(c, src))
       .catch(() => { c.meteora30mFailed = true; }),
@@ -770,16 +814,17 @@ export function evaluate(c, nowMs) {
     cautions.push("volume organik 1j hanya " +
       c.organicVolShare1hPct.toFixed(1) + "% dari total (banyak bot/wash)");
   if (c.botsPct !== null && c.botsPct > CFG.botsMaxPct)
-    rejects.push("bots " + c.botsPct.toFixed(1) + "% > " + CFG.botsMaxPct + "%");
+    rejects.push("bots (Jupiter) " + c.botsPct.toFixed(1) + "% > " + CFG.botsMaxPct + "%");
   else if (c.botsPct !== null && c.botsPct > CFG.botsCautionPct)
-    cautions.push("bots " + c.botsPct.toFixed(1) + "%");
-  else if (c.botsPct === null) missing.push("bots %");
+    cautions.push("bots (Jupiter) " + c.botsPct.toFixed(1) + "%");
+  else if (c.botsPct === null) missing.push("bots (Jupiter) %");
   if (c.devPct !== null && c.devPct > CFG.devMaxPct)
     rejects.push("dev pegang " + c.devPct.toFixed(2) + "% > " + CFG.devMaxPct + "%");
   else if (c.devPct !== null && c.devPct > CFG.devCautionPct)
     cautions.push("dev pegang " + c.devPct.toFixed(2) + "%");
   else if (c.devPct === null) missing.push("dev %");
   if (c.holders === null) missing.push("holders");
+  rugCheckGate(c, rejects, cautions, missing);
 
   const score = scoreOf(c, nowMs);
   let verdict;
@@ -926,15 +971,16 @@ export function evaluateNewPool(c, nowMs) {
       CFG.newPoolTopHoldersMaxPct + "%");
   else reasons.push("top holders " + c.topHoldersPct.toFixed(1) + "%");
   if (c.botsPct === null) {
-    cautions.push("bots tidak terukur"); missing.push("bots %");
+    cautions.push("bots (Jupiter) tidak terukur"); missing.push("bots (Jupiter) %");
   } else if (c.botsPct > CFG.newPoolBotsMaxPct)
-    rejects.push("bots " + c.botsPct.toFixed(1) + "% > " + CFG.newPoolBotsMaxPct + "%");
-  else reasons.push("bots " + c.botsPct.toFixed(1) + "%");
+    rejects.push("bots (Jupiter) " + c.botsPct.toFixed(1) + "% > " + CFG.newPoolBotsMaxPct + "%");
+  else reasons.push("bots (Jupiter) " + c.botsPct.toFixed(1) + "%");
   if (c.vol30m === null) missing.push("volume30m");
   if (c.feeActiveTvl30mPct === null) missing.push("fee/activeTVL 30m");
   if (c.holders === null) missing.push("holders");
   if (c.devPct === null) missing.push("dev %");
   if (c.organicScore === null) missing.push("organic score");
+  rugCheckGate(c, rejects, cautions, missing);
 
   const score = newPoolScoreOf(c);
   let label = null;
@@ -986,6 +1032,18 @@ function fitMessage(blocks) {
   return joined();
 }
 
+function rugCheckLine(c) {
+  if (!Array.isArray(c.rugRisks)) return "RugCheck: tidak terukur";
+  const score = c.rugScore !== null
+    ? "skor " + Math.round(c.rugScore) + "/100 (makin kecil makin aman)"
+    : "skor tidak terukur";
+  const risks = c.rugRisks.length
+    ? c.rugRisks.map((r) => r.name + " (" + r.level + ")").join("; ")
+    : "tidak ada risiko tercatat";
+  return "RugCheck: " + score + " · risiko: " + risks +
+    (c.rugLpLockedPct !== null
+      ? " · LP terkunci " + c.rugLpLockedPct.toFixed(1) + "%" : "");
+}
 export function alertMessage(c, ev, nowMs) {
   const icon = ev.verdict === "Relatif Sehat" ? "🟢" : "🟡";
   const p = ev.score.parts;
@@ -1035,7 +1093,7 @@ export function alertMessage(c, ev, nowMs) {
         "; API tidak menyatakan jumlah holder-nya, bukan klaim top10)"),
       bullet("Holders: " + (c.holders ?? "?") +
         " · Dev: " + (c.devPct?.toFixed(2) ?? "?") + "%" +
-        " · Bots: " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
+        " · Bots (Jupiter): " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
         " · Organic: " + (c.organicScore?.toFixed(0) ?? "?")),
       bullet("Bundler: " + (c.bundlerHoldPct !== null
           ? "pegang " + c.bundlerHoldPct.toFixed(1) + "% supply (ATH)" +
@@ -1049,6 +1107,7 @@ export function alertMessage(c, ev, nowMs) {
         (c.insiderPct !== null ? "%" : "")),
       bullet("Red flag dicek: likuiditas vs volume, konsentrasi holder, " +
         "bundler/sniper, vertikal-lalu-dump, aktivitas organik, bots/dev."),
+      bullet(escHtml(rugCheckLine(c))),
     ].join("\n")),
     section("CA / Pool", [
       bullet("CA: <code>" + escHtml(c.token) + "</code>"),
@@ -1119,8 +1178,9 @@ export function newPoolMessage(c, ev, nowMs) {
         escText(c.topHoldersSource || "sumber tidak diketahui", 48) + ")"),
       bullet("Holders: " + (c.holders ?? "?") +
         " · Dev: " + (c.devPct?.toFixed(2) ?? "?") + "%" +
-        " · Bots: " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
+        " · Bots (Jupiter): " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
         " · Organic: " + (c.organicScore?.toFixed(0) ?? "?")),
+      bullet(escHtml(rugCheckLine(c))),
     ].join("\n")),
     section("Saran range", bullet(
       "Bid-ask SOL di bawah harga: -" + r.widthPct.toFixed(1) + "%..0%" +
@@ -1139,7 +1199,7 @@ export function newPoolMessage(c, ev, nowMs) {
       ["Meteora", "https://app.meteora.ag/dlmm/" + encodeURIComponent(c.pool || "")],
     ])),
     section("Sumber &amp; data kurang", [
-      bullet("Sumber: Meteora new dlmm/dlmm_pro + data 30m per alamat pool + enrich Jupiter"),
+      bullet("Sumber: Meteora new dlmm/dlmm_pro + data 30m per alamat pool + enrich Jupiter/RugCheck"),
       bullet("Data masih kurang: " +
         escHtml(ev.missing.length ? ev.missing.join("; ") : "tidak ada")),
     ].join("\n")),
@@ -1450,6 +1510,7 @@ async function selfTest() {
       mintAuthority: false, freezeAuthority: false,
       launchpad: "met-dbc", bondingCurvePct: 55,
       bundlerHoldPct: 5, bundlerCount: 3, sniperPct: 2, insiderPct: 3,
+      rugScore: 10, rugRisks: [], rugLpLockedPct: 80,
     });
     return c;
   };
@@ -1488,6 +1549,8 @@ async function selfTest() {
     ["bots tinggi", (c) => { c.botsPct = 60; }],
     ["dev besar", (c) => { c.devPct = 25; }],
     ["pair bukan SOL", (c) => { c.pairSol = false; }],
+    ["RugCheck danger", (c) => {
+      c.rugRisks = [{ name: "Mint Authority still enabled", level: "danger" }]; }],
   ];
   for (const [name, mutate] of cases) {
     const c = good(); mutate(c);
@@ -1515,6 +1578,27 @@ async function selfTest() {
   const noSniper = good(); noSniper.sniperPct = null; noSniper.sniperCount = null;
   eq("sniper tidak terukur dinyatakan",
     evaluate(noSniper, now).missing.some((m) => m.includes("sniper tidak terukur")), true);
+  // RugCheck: warn = hati-hati, gagal fetch = data kurang.
+  const rugWarn = good();
+  rugWarn.rugScore = 16; rugWarn.rugLpLockedPct = 46.7;
+  rugWarn.rugRisks = [{ name: "Low amount of LP Providers", level: "warn" }];
+  const evRugWarn = evaluate(rugWarn, now);
+  eq("RugCheck warn hati-hati", evRugWarn.verdict, "Perlu Hati-hati");
+  eq("RugCheck warn jadi caution",
+    evRugWarn.cautions.some((x) => x.includes("RugCheck warn")), true);
+  const rugFail = good(); rugFail.rugRisks = null; rugFail.rugScore = null;
+  await fetchRugCheck(rugFail, async () => { throw new Error("HTTP 500"); });
+  eq("RugCheck fetch gagal ditandai", rugFail.rugFailed, true);
+  const evRugFail = evaluate(rugFail, now);
+  eq("RugCheck tidak terukur caution",
+    evRugFail.cautions.includes("RugCheck tidak terukur"), true);
+  eq("RugCheck tidak terukur data kurang",
+    evRugFail.missing.includes("RugCheck"), true);
+  const rugParsed = good();
+  applyRugCheck(rugParsed, { score_normalised: 16, lpLockedPct: 46.68,
+    risks: [{ name: "Low amount of LP Providers", level: "warn" }] });
+  eq("RugCheck parse skor", rugParsed.rugScore, 16);
+  eq("RugCheck parse risiko", rugParsed.rugRisks[0].level, "warn");
 
   // Parser discovery/enrich.
   const met = meteoraPool({
@@ -1588,6 +1672,13 @@ async function selfTest() {
     msg.includes("bukan klaim top10"), true);
   eq("pesan data kurang", msg.includes("Data masih kurang:"), true);
   eq("pesan saran", msg.includes("<b>Saran</b>") && msg.includes("Bisa dipantau"), true);
+  eq("pesan RugCheck skor", msg.includes(
+    "RugCheck: skor 10/100 (makin kecil makin aman)"), true);
+  eq("pesan RugCheck LP terkunci", msg.includes("LP terkunci 80.0%"), true);
+  eq("pesan label Bots (Jupiter)", msg.includes("Bots (Jupiter): 10.0%"), true);
+  const rugWarnMsg = alertMessage(rugWarn, evRugWarn, now);
+  eq("pesan RugCheck warn tampil", rugWarnMsg.includes(
+    "Low amount of LP Providers (warn)"), true);
   const st = { alerted: { [good().token]: now - 1000 } };
   eq("cooldown aktif", inCooldown(st, good(), now), true);
   eq("cooldown lewat", inCooldown(st, good(), now + CFG.cooldownMs + 1), false);
@@ -1606,6 +1697,7 @@ async function selfTest() {
       topHoldersSource: "Jupiter audit.topHoldersPercentage",
       devPct: 2, botsPct: 10, organicScore: 80,
       mintAuthority: false, freezeAuthority: false,
+      rugScore: 10, rugRisks: [], rugLpLockedPct: 80,
     });
     return c;
   };
@@ -1618,6 +1710,8 @@ async function selfTest() {
     ["likuiditas pool kecil", (c) => { c.liq = 4_000; }],
     ["tx5m sedikit", (c) => { c.tx5m = 4; }],
     ["volume5m lemah", (c) => { c.vol5m = 400; }],
+    ["RugCheck danger", (c) => {
+      c.rugRisks = [{ name: "Freeze Authority still enabled", level: "danger" }]; }],
     ["mcap kecil", (c) => { c.mcap = 15_000; }],
     ["authority aktif", (c) => { c.mintAuthority = true; }],
     ["top holders tinggi", (c) => { c.topHoldersPct = 60; }],
@@ -1636,6 +1730,19 @@ async function selfTest() {
     evUnknownAuth.label, "BIASA");
   eq("new pool authority tidak diketahui dinyatakan",
     evUnknownAuth.cautions.some((x) => x.includes("authority tidak diketahui")), true);
+  const poolRugWarn = goodPool();
+  poolRugWarn.rugRisks = [{ name: "Low amount of LP Providers", level: "warn" }];
+  const evPoolRugWarn = evaluateNewPool(poolRugWarn, now);
+  eq("new pool RugCheck warn tetap lolos BIASA", evPoolRugWarn.label, "BIASA");
+  eq("new pool RugCheck warn jadi caution",
+    evPoolRugWarn.cautions.some((x) => x.includes("RugCheck warn")), true);
+  const poolRugFail = goodPool();
+  poolRugFail.rugRisks = null; poolRugFail.rugScore = null;
+  const evPoolRugFail = evaluateNewPool(poolRugFail, now);
+  eq("new pool RugCheck tidak terukur caution",
+    evPoolRugFail.cautions.includes("RugCheck tidak terukur"), true);
+  eq("new pool RugCheck tidak terukur data kurang",
+    evPoolRugFail.missing.includes("RugCheck"), true);
   const poolYoung = goodPool();
   poolYoung.poolCreatedAtMs = now - 2 * 60000;
   eq("new pool umur 2 mnt tidak kena kriteria trenches",
@@ -1665,6 +1772,10 @@ async function selfTest() {
   eq("pesan new pool bin step", poolMsg.includes("Bin step: 50"), true);
   eq("pesan new pool range", poolMsg.includes("<b>Saran range</b>") && poolMsg.includes("Bid-ask SOL"), true);
   eq("pesan new pool fee", poolMsg.includes("Fee/activeTVL: 0.3000%/30m"), true);
+  eq("pesan new pool RugCheck skor", poolMsg.includes(
+    "RugCheck: skor 10/100 (makin kecil makin aman)"), true);
+  eq("pesan new pool label Bots (Jupiter)",
+    poolMsg.includes("Bots (Jupiter): 10.0%"), true);
   const stPool = { alertedNewPool: { [goodPool().pool]: now - 1000 } };
   eq("cooldown new pool aktif", inCooldownNewPool(stPool, goodPool(), now), true);
   eq("cooldown new pool lewat",
