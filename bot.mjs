@@ -23,6 +23,10 @@
 //   dev/bots/bundler/sniper/insider, organic score, holders.
 // - RugCheck summary: skor + risiko; level danger ditolak,
 //   warn jadi hati-hati, gagal fetch dinyatakan tidak terukur.
+// - Cluster proxy data gratis (bundler/insider/sniper/konsentrasi/
+//   bots/wash) di pesan alert + cek CA; BUKAN peta cluster
+//   BubbleMaps. Cek CA juga mengambil RugCheck report penuh
+//   (top-10 + insider di top holders), alert scan summary saja.
 // - GMGN rank hanya bila GMGN_API_KEY ada (sniper/bundler);
 //   tanpa key dan tanpa field Jupiter, sniper dinyatakan tidak
 //   terukur, tidak dikarang.
@@ -267,11 +271,14 @@ export function blankCandidate(token) {
     organicVolShare1hPct: null,
     mintAuthority: null, freezeAuthority: null, // true=aktif
     launchpad: null, bondingCurvePct: null, graduatedPool: null,
-    bundlerHoldPct: null, bundlerCount: null,
+    bundlerHoldPct: null, bundlerNowPct: null, bundlerCount: null,
     sniperPct: null, sniperCount: null, insiderPct: null,
     // RugCheck summary: risks null = belum/gagal terukur.
     rugScore: null, rugRisks: null, rugLpLockedPct: null,
     rugFailed: false,
+    // RugCheck report penuh (cek CA saja): top-10 + insider.
+    rugTop10Pct: null, rugInsiderCount: null, rugInsiderPct: null,
+    rugReportFailed: false,
     // Pool DLMM (tipe 🆕 new pool)
     poolType: null, binStep: null, activeTvl: null,
     vol30m: null, tx30m: null, fee30mUsd: null,
@@ -594,6 +601,7 @@ export function applyJupiter(c, t) {
   c.insiderPct = num(a.insiderPct) ?? c.insiderPct;
   if (a.bundlerStats && typeof a.bundlerStats === "object") {
     c.bundlerHoldPct = num(a.bundlerStats.holdingPctATH) ?? c.bundlerHoldPct;
+    c.bundlerNowPct = num(a.bundlerStats.holdingPct) ?? c.bundlerNowPct;
     c.bundlerCount = num(a.bundlerStats.totalBundles) ?? c.bundlerCount;
   }
   const s5 = t.stats5m, s1 = t.stats1h;
@@ -646,6 +654,43 @@ export async function fetchRugCheck(c, fetcher) {
       encodeURIComponent(c.token) + "/report/summary", {}, 12000);
     applyRugCheck(c, data);
   } catch { c.rugFailed = true; }
+  return c;
+}
+// RugCheck report penuh, khusus cek CA: top-10 holder % dan
+// wallet insider di daftar top holders. Alert scan tetap summary
+// saja agar ringan. Gagal = data kurang, summary tetap dipakai.
+export function applyRugCheckReport(c, data) {
+  if (!data || typeof data !== "object" || !Array.isArray(data.topHolders))
+    throw new Error("respons RugCheck report tidak dikenal");
+  const holders = data.topHolders.filter((h) => h && typeof h === "object");
+  c.rugTop10Pct = holders.slice(0, 10)
+    .reduce((sum, h) => sum + (num(h.pct) || 0), 0);
+  const insiders = holders.filter((h) => h.insider === true);
+  c.rugInsiderCount = insiders.length;
+  c.rugInsiderPct = insiders.reduce((sum, h) => sum + (num(h.pct) || 0), 0);
+  // Summary gagal tapi report berhasil: isi skor/risiko dari report,
+  // tanpa menimpa LP terkunci summary dengan null dari report.
+  if (!Array.isArray(c.rugRisks) && Array.isArray(data.risks)) {
+    c.rugScore = num(data.score_normalised) ?? c.rugScore;
+    c.rugRisks = data.risks
+      .filter((r) => r && typeof r === "object")
+      .map((r) => ({
+        name: String(r.name || "risiko tanpa nama").slice(0, 80),
+        level: String(r.level || "tidak diketahui").toLowerCase(),
+      }));
+    c.rugFailed = false;
+  }
+  if (c.rugLpLockedPct === null) c.rugLpLockedPct = num(data.lpLockedPct);
+  c.rugReportFailed = false;
+  return c;
+}
+export async function fetchRugCheckReport(c, fetcher) {
+  try {
+    const data = await fetcher(
+      "https://api.rugcheck.xyz/v1/tokens/" +
+      encodeURIComponent(c.token) + "/report", {}, 15000);
+    applyRugCheckReport(c, data);
+  } catch { c.rugReportFailed = true; }
   return c;
 }
 // Gate RugCheck: danger = tolak, warn = hati-hati, tidak terukur
@@ -1094,6 +1139,122 @@ function fitMessage(blocks) {
   return joined();
 }
 
+// Cluster proxy dari data gratis: gabungan bundler, insider,
+// sniper, konsentrasi top holder, bots, dan wash (volume organik
+// kecil). Ini info saja, tidak mengubah skor/gate alert; gate lama
+// (bundler >20%, top >50%, bots >35% tolak) tetap berlaku.
+// Bukan peta cluster BubbleMaps: tidak ada graf siapa-mendanai-siapa.
+export function clusterAssessment(c) {
+  let points = 0, measured = 0;
+  const reasons = [];
+  const bundler = c.bundlerHoldPct ?? c.bundlerNowPct;
+  if (bundler !== null && bundler !== undefined) {
+    measured++;
+    if (bundler > CFG.bundlerHoldMaxPct) {
+      points += 3; reasons.push("bundler ATH " + bundler.toFixed(1) + "%");
+    } else if (bundler > 10) {
+      points += 2; reasons.push("bundler ATH " + bundler.toFixed(1) + "%");
+    } else if (bundler > 5) {
+      points += 1; reasons.push("bundler ATH " + bundler.toFixed(1) + "%");
+    }
+  }
+  const insider = Math.max(c.insiderPct ?? -1, c.rugInsiderPct ?? -1);
+  if (insider >= 0) {
+    measured++;
+    if (insider > CFG.insiderMaxPct) {
+      points += 3; reasons.push("insider " + insider.toFixed(1) + "%");
+    } else if (insider > 10) {
+      points += 2; reasons.push("insider " + insider.toFixed(1) + "%");
+    } else if (insider > 5) {
+      points += 1; reasons.push("insider " + insider.toFixed(1) + "%");
+    }
+  }
+  if (c.sniperPct !== null && c.sniperPct !== undefined) {
+    measured++;
+    if (c.sniperPct > CFG.sniperMaxPct) {
+      points += 2; reasons.push("sniper " + c.sniperPct.toFixed(1) + "%");
+    } else if (c.sniperPct > 5) {
+      points += 1; reasons.push("sniper " + c.sniperPct.toFixed(1) + "%");
+    }
+  }
+  const top = Math.max(c.topHoldersPct ?? -1, c.rugTop10Pct ?? -1);
+  if (top >= 0) {
+    measured++;
+    if (top > CFG.topHoldersMaxPct) {
+      points += 3; reasons.push("top holder " + top.toFixed(1) + "%");
+    } else if (top > CFG.topHoldersStrongPct) {
+      points += 2; reasons.push("top holder " + top.toFixed(1) + "%");
+    } else if (top > 30) {
+      points += 1; reasons.push("top holder " + top.toFixed(1) + "%");
+    }
+  }
+  if (c.botsPct !== null && c.botsPct !== undefined) {
+    measured++;
+    if (c.botsPct > CFG.botsMaxPct) {
+      points += 2; reasons.push("bots (Jupiter) " + c.botsPct.toFixed(1) + "%");
+    } else if (c.botsPct > 25) {
+      points += 1; reasons.push("bots (Jupiter) " + c.botsPct.toFixed(1) + "%");
+    }
+  }
+  if (c.organicVolShare1hPct !== null &&
+      c.organicVolShare1hPct !== undefined) {
+    measured++;
+    if (c.organicVolShare1hPct < 5) {
+      points += 2;
+      reasons.push("volume organik 1j hanya " +
+        c.organicVolShare1hPct.toFixed(1) + "% (wash)");
+    } else if (c.organicVolShare1hPct < 15) {
+      points += 1;
+      reasons.push("volume organik 1j " +
+        c.organicVolShare1hPct.toFixed(1) + "%");
+    }
+  }
+  if (measured < 2)
+    return { level: "Tidak terukur", points, measured,
+      reasons: ["data cluster kurang"] };
+  const level = points >= 4 ? "Tinggi" : points >= 2 ? "Sedang" : "Rendah";
+  return { level, points, measured,
+    reasons: reasons.length ? reasons : ["tidak ada sinyal cluster kuat"] };
+}
+const pctOr = (v) => v !== null && v !== undefined
+  ? v.toFixed(1) + "%" : "tidak terukur";
+// Section cluster untuk pesan. rugReport=true hanya cek CA (report
+// penuh diambil); alert scan summary saja, jadi baris insider/top-10
+// RugCheck tidak ditampilkan di sana.
+export function clusterSection(c, rugReport = false) {
+  const a = clusterAssessment(c);
+  const bundler = c.bundlerCount === null && c.bundlerNowPct === null &&
+      c.bundlerHoldPct === null
+    ? "tidak terukur"
+    : (c.bundlerCount !== null ? c.bundlerCount + " bundle · " : "") +
+      "pegang sekarang " + pctOr(c.bundlerNowPct) +
+      " · ATH " + pctOr(c.bundlerHoldPct);
+  let insider = "Jupiter " + pctOr(c.insiderPct);
+  if (rugReport)
+    insider += c.rugInsiderCount !== null
+      ? " · RugCheck top holders: " + c.rugInsiderCount +
+        " wallet insider, total " + pctOr(c.rugInsiderPct)
+      : " · RugCheck report tidak terukur";
+  const sniper = c.sniperPct !== null ? c.sniperPct.toFixed(1) + "%"
+    : c.sniperCount !== null ? c.sniperCount + " wallet"
+    : "tidak terukur";
+  let konsentrasi = "top holders " + pctOr(c.topHoldersPct) + " (" +
+    escText(c.topHoldersSource || "sumber tidak diketahui", 48) + ")";
+  if (rugReport)
+    konsentrasi += " · top-10 RugCheck " + pctOr(c.rugTop10Pct);
+  return section("Cluster (proxy data gratis)", [
+    bullet("Kesimpulan: <b>" + a.level + "</b> — " +
+      escHtml(a.reasons.join("; ")) +
+      ". Proxy dari data gratis, bukan peta cluster BubbleMaps."),
+    bullet("Bundler (Jupiter): " + bundler),
+    bullet("Insider: " + insider + " · Sniper: " + sniper),
+    bullet("Konsentrasi: " + konsentrasi),
+    bullet("Bots (Jupiter): " + pctOr(c.botsPct) +
+      " · Volume organik 1j: " + pctOr(c.organicVolShare1hPct) +
+      (c.organicVolShare1hPct !== null && c.organicVolShare1hPct < 5
+        ? " (wash/bot dominan)" : "")),
+  ].join("\n"));
+}
 function rugCheckLine(c) {
   if (!Array.isArray(c.rugRisks)) return "RugCheck: tidak terukur";
   const score = c.rugScore !== null
@@ -1157,20 +1318,11 @@ export function alertMessage(c, ev, nowMs) {
         " · Dev: " + (c.devPct?.toFixed(2) ?? "?") + "%" +
         " · Bots (Jupiter): " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
         " · Organic: " + (c.organicScore?.toFixed(0) ?? "?")),
-      bullet("Bundler: " + (c.bundlerHoldPct !== null
-          ? "pegang " + c.bundlerHoldPct.toFixed(1) + "% supply (ATH)" +
-            (c.bundlerCount !== null ? ", " + c.bundlerCount + " bundle" : "")
-          : "tidak terukur") +
-        " · Sniper: " + (c.sniperPct !== null
-          ? c.sniperPct.toFixed(1) + "%"
-          : c.sniperCount !== null ? c.sniperCount + " wallet"
-          : "tidak terukur dari API yang dipakai") +
-        " · Insider: " + (c.insiderPct?.toFixed(1) ?? "tidak terukur") +
-        (c.insiderPct !== null ? "%" : "")),
       bullet("Red flag dicek: likuiditas vs volume, konsentrasi holder, " +
         "bundler/sniper, vertikal-lalu-dump, aktivitas organik, bots/dev."),
       bullet(escHtml(rugCheckLine(c))),
     ].join("\n")),
+    clusterSection(c),
     section("CA / Pool", [
       bullet("CA: <code>" + escHtml(c.token) + "</code>"),
       ...(c.pool ? [bullet("Pool: <code>" + escHtml(c.pool) + "</code>")] : []),
@@ -1244,6 +1396,7 @@ export function newPoolMessage(c, ev, nowMs) {
         " · Organic: " + (c.organicScore?.toFixed(0) ?? "?")),
       bullet(escHtml(rugCheckLine(c))),
     ].join("\n")),
+    clusterSection(c),
     section("Saran range", bullet(
       "Bid-ask SOL di bawah harga: -" + r.widthPct.toFixed(1) + "%..0%" +
       (r.bins !== null ? " (~" + r.bins + " bin, plafon 69)"
@@ -1329,18 +1482,9 @@ export function checkCaMessage(c, ev, pools, nowMs) {
         " · Dev: " + (c.devPct?.toFixed(2) ?? "?") + "%" +
         " · Bots (Jupiter): " + (c.botsPct?.toFixed(1) ?? "?") + "%" +
         " · Organic: " + (c.organicScore?.toFixed(0) ?? "?")),
-      bullet("Bundler: " + (c.bundlerHoldPct !== null
-          ? "pegang " + c.bundlerHoldPct.toFixed(1) + "% supply (ATH)" +
-            (c.bundlerCount !== null ? ", " + c.bundlerCount + " bundle" : "")
-          : "tidak terukur") +
-        " · Sniper: " + (c.sniperPct !== null
-          ? c.sniperPct.toFixed(1) + "%"
-          : c.sniperCount !== null ? c.sniperCount + " wallet"
-          : "tidak terukur dari API yang dipakai") +
-        " · Insider: " + (c.insiderPct?.toFixed(1) ?? "tidak terukur") +
-        (c.insiderPct !== null ? "%" : "")),
       bullet(escHtml(rugCheckLine(c))),
     ].join("\n")),
+    clusterSection(c, true),
   );
   if (pools === null)
     blocks.push(section("Pool DLMM/DLMM Pro",
@@ -1390,16 +1534,20 @@ export function checkCaMessage(c, ev, pools, nowMs) {
 }
 
 // Analisis satu CA untuk fitur cek CA: enrich sama seperti alert
-// trenches + pool Meteora token itu, nilai dengan evaluate yang
-// sama. Selalu menghasilkan pesan, walau red flag.
+// trenches + RugCheck report penuh (cluster) + pool Meteora token
+// itu, nilai dengan evaluate yang sama. Selalu menghasilkan
+// pesan, walau red flag.
 export async function analyzeCa(ca, fetcher = fetchJson, nowMs = Date.now()) {
   const c = blankCandidate(ca);
   c.sources = ["Cek CA"];
-  const [, pools] = await Promise.all([
+  const [, , pools] = await Promise.all([
     enrich(c, fetcher),
+    fetchRugCheckReport(c, fetcher),
     fetchMeteoraTokenPools(ca, fetcher).catch(() => null),
   ]);
   const ev = evaluate(c, nowMs);
+  if (c.rugReportFailed && !ev.missing.includes("RugCheck report (cluster)"))
+    ev.missing.push("RugCheck report (cluster)");
   return { c, ev, pools, message: checkCaMessage(c, ev, pools, nowMs) };
 }
 
@@ -1842,7 +1990,8 @@ async function selfTest() {
       devPct: 2, botsPct: 10, organicScore: 80,
       mintAuthority: false, freezeAuthority: false,
       launchpad: "met-dbc", bondingCurvePct: 55,
-      bundlerHoldPct: 5, bundlerCount: 3, sniperPct: 2, insiderPct: 3,
+      bundlerHoldPct: 5, bundlerNowPct: 2, bundlerCount: 3,
+      sniperPct: 2, insiderPct: 3, organicVolShare1hPct: 50,
       rugScore: 10, rugRisks: [], rugLpLockedPct: 80,
     });
     return c;
@@ -1932,6 +2081,59 @@ async function selfTest() {
     risks: [{ name: "Low amount of LP Providers", level: "warn" }] });
   eq("RugCheck parse skor", rugParsed.rugScore, 16);
   eq("RugCheck parse risiko", rugParsed.rugRisks[0].level, "warn");
+  // Cluster proxy data gratis: kesimpulan + report penuh cek CA.
+  eq("cluster rendah kandidat sehat", clusterAssessment(good()).level, "Rendah");
+  const clusterSedang = good(); clusterSedang.topHoldersPct = 45;
+  eq("cluster sedang top 45%", clusterAssessment(clusterSedang).level, "Sedang");
+  const clusterTinggi = good();
+  clusterTinggi.bundlerHoldPct = 40.3; clusterTinggi.botsPct = 27.1;
+  clusterTinggi.organicVolShare1hPct = 3.1;
+  eq("cluster tinggi bundler+bots+wash",
+    clusterAssessment(clusterTinggi).level, "Tinggi");
+  eq("cluster alasan bundler ATH",
+    clusterAssessment(clusterTinggi).reasons.some((r) =>
+      r.includes("bundler ATH 40.3%")), true);
+  eq("cluster data hilang tidak terukur",
+    clusterAssessment(blankCandidate(good().token)).level, "Tidak terukur");
+  const rugReport = good();
+  applyRugCheckReport(rugReport, {
+    score_normalised: 16, risks: [],
+    topHolders: [
+      { pct: 6.8, insider: true }, { pct: 4.7, insider: false },
+      { pct: 2.8, insider: true }, { pct: 2.8, insider: false },
+      { pct: 2.4, insider: false }, { pct: 2.0, insider: false },
+      { pct: 1.8, insider: false }, { pct: 1.6, insider: false },
+      { pct: 1.5, insider: false }, { pct: 1.4, insider: false },
+      { pct: 1.2, insider: true },
+    ],
+  });
+  eq("RugCheck report top-10 %",
+    Math.round(rugReport.rugTop10Pct * 10) / 10, 27.8);
+  eq("RugCheck report insider count", rugReport.rugInsiderCount, 3);
+  eq("RugCheck report insider %",
+    Math.round(rugReport.rugInsiderPct * 10) / 10, 10.8);
+  const rugReportFail = good();
+  await fetchRugCheckReport(rugReportFail,
+    async () => { throw new Error("HTTP 500"); });
+  eq("RugCheck report gagal ditandai", rugReportFail.rugReportFailed, true);
+  const clusterMsg = clusterSection(rugReport, true);
+  eq("cluster section judul proxy",
+    clusterMsg.includes("<b>Cluster (proxy data gratis)</b>"), true);
+  eq("cluster section bukan BubbleMaps",
+    clusterMsg.includes("bukan peta cluster BubbleMaps"), true);
+  eq("cluster section bundler sekarang+ATH",
+    clusterMsg.includes("3 bundle") &&
+    clusterMsg.includes("pegang sekarang 2.0%") &&
+    clusterMsg.includes("ATH 5.0%"), true);
+  eq("cluster section insider RugCheck",
+    clusterMsg.includes("3 wallet insider, total 10.8%"), true);
+  eq("cluster section top-10 RugCheck",
+    clusterMsg.includes("top-10 RugCheck 27.8%"), true);
+  eq("cluster section alert tanpa report RugCheck",
+    clusterSection(good()).includes("RugCheck top holders"), false);
+  eq("cluster section data hilang dinyatakan",
+    clusterSection(blankCandidate(good().token), true)
+      .includes("tidak terukur"), true);
 
   // Parser discovery/enrich.
   const met = meteoraPool({
@@ -1983,13 +2185,14 @@ async function selfTest() {
     audit: { mintAuthorityDisabled: true, freezeAuthorityDisabled: true,
       topHoldersPercentage: 30, devBalancePercentage: 2,
       botHoldersPercentage: 10, sniperPct: 2, insiderPct: 3,
-      bundlerStats: { totalBundles: 3, holdingPctATH: 5 } },
+      bundlerStats: { totalBundles: 3, holdingPct: 2, holdingPctATH: 5 } },
     stats5m: { buyVolume: 5000, sellVolume: 3000, numBuys: 70, numSells: 50 },
     stats1h: { buyVolume: 35000, sellVolume: 25000,
       buyOrganicVolume: 20000, sellOrganicVolume: 10000, priceChange: 25 },
   });
   eq("jupiter authority mati", enriched.mintAuthority, false);
-  eq("jupiter bundler", enriched.bundlerHoldPct, 5);
+  eq("jupiter bundler ATH", enriched.bundlerHoldPct, 5);
+  eq("jupiter bundler sekarang", enriched.bundlerNowPct, 2);
   eq("jupiter organic vol share",
     Math.round(enriched.organicVolShare1hPct), 50);
 
@@ -2009,6 +2212,9 @@ async function selfTest() {
     "RugCheck: skor 10/100 (makin kecil makin aman)"), true);
   eq("pesan RugCheck LP terkunci", msg.includes("LP terkunci 80.0%"), true);
   eq("pesan label Bots (Jupiter)", msg.includes("Bots (Jupiter): 10.0%"), true);
+  eq("pesan alert section cluster",
+    msg.includes("<b>Cluster (proxy data gratis)</b>") &&
+    msg.includes("Kesimpulan: <b>Rendah</b>"), true);
   const rugWarnMsg = alertMessage(rugWarn, evRugWarn, now);
   eq("pesan RugCheck warn tampil", rugWarnMsg.includes(
     "Low amount of LP Providers (warn)"), true);
@@ -2103,6 +2309,8 @@ async function selfTest() {
     "<b>🆕 NEW POOL DLMM — KUAT · SKOR " + evPool.score.total + "/100"), true);
   eq("pesan new pool risiko tinggi", poolMsg.includes("Pool baru risiko tinggi"), true);
   eq("pesan new pool bin step", poolMsg.includes("Bin step: 50"), true);
+  eq("pesan new pool section cluster",
+    poolMsg.includes("<b>Cluster (proxy data gratis)</b>"), true);
   eq("pesan new pool range", poolMsg.includes("<b>Saran range</b>") && poolMsg.includes("Bid-ask SOL"), true);
   eq("pesan new pool fee", poolMsg.includes("Fee/activeTVL: 0.3000%/30m"), true);
   eq("pesan new pool RugCheck skor", poolMsg.includes(
@@ -2258,6 +2466,8 @@ async function selfTest() {
   eq("cek CA pesan link BubbleMaps",
     redMsg.includes(">BubbleMaps</a>") &&
     redMsg.includes("https://app.bubblemaps.io/sol/token/" + caSolc), true);
+  eq("cek CA pesan section cluster",
+    redMsg.includes("<b>Cluster (proxy data gratis)</b>"), true);
   eq("cek CA pesan CA dalam code",
     redMsg.includes("<code>" + caSolc + "</code>"), true);
   const noPoolMsg = checkCaMessage(good(), evGood, [], now);

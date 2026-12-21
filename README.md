@@ -150,6 +150,16 @@ holders/top/dev/bots/organic/authority, saran range bid-ask
 fleksibel, CA, pool, link, data masih kurang, peringatan pool
 baru risiko tinggi.
 
+Semua pesan (trenches, new pool, cek CA) memuat section
+**Cluster (proxy data gratis)**: kesimpulan Rendah/Sedang/Tinggi
+dari bundler Jupiter (jumlah bundle, % pegang sekarang, % ATH),
+insider, sniper, konsentrasi top holder, bots (Jupiter), dan
+volume organik 1j (wash), data tidak terukur dinyatakan apa
+adanya. Ini proxy, **bukan peta cluster BubbleMaps**, dan tidak
+mengubah skor/gate alert. Cek CA juga mengambil RugCheck
+report penuh untuk top-10 % dan wallet insider di top holders;
+alert scan tetap RugCheck summary saja agar ringan.
+
 ## 🔍 Cek CA lewat Telegram
 
 Kirim CA token Solana ke bot (chat pemilik, id sama dengan
