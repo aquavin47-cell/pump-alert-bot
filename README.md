@@ -50,13 +50,17 @@ walau lolos saringan.
 
 ## 🆕 NEW POOL DLMM (tipe kedua)
 
+Ambang likuiditas $1.500 dan bots 60% dilonggarkan atas
+keputusan Mulyo 21 Des 2026 khusus tipe ini; trenches tetap
+likuiditas $10.000 dan bots 35%.
+
 Pool Meteora DLMM baru dari discovery `new` timeframe 5m/1j,
 dinilai per pool. Kriteria trenches umur >10 menit **tidak**
 dipakai di tipe ini. Syarat (default, semua via `.env`):
 
 - Umur pool ≤60 menit (`NEWPOOL_AGE_MAX_MINUTES`), pair
   token/SOL saja (stable/SOL ditolak).
-- Likuiditas pool (TVL) ≥$5.000 (`NEWPOOL_LIQ_MIN_USD`),
+- Likuiditas pool (TVL) ≥$1.500 (`NEWPOOL_LIQ_MIN_USD`),
   tx 5m ≥5 (`NEWPOOL_TX5M_MIN`), volume 5m ≥$500
   (`NEWPOOL_VOL5M_MIN_USD`), mcap ≥$20.000
   (`NEWPOOL_MCAP_MIN_USD`).
@@ -64,7 +68,7 @@ dipakai di tipe ini. Syarat (default, semua via `.env`):
   ditolak, tidak diketahui = lolos label BIASA dengan catatan
   hati-hati dinyatakan di pesan.
 - Top holders ≤50% (`NEWPOOL_TOP_HOLDERS_MAX_PCT`) dan bots
-  ≤35% (`NEWPOOL_BOTS_MAX_PCT`) bila terukur; tidak terukur =
+  ≤60% (`NEWPOOL_BOTS_MAX_PCT`) bila terukur; tidak terukur =
   catatan hati-hati + data kurang.
 - Skor 0–100 ≥50 (`NEWPOOL_SCORE_MIN`) = likuiditas 20 +
   volume 20 + tx 15 + fee 15 + mcap 10 + keamanan 20.

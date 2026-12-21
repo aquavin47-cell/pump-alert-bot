@@ -123,12 +123,12 @@ const CFG = {
   scoreHealthyMin: numEnv("SCORE_HEALTHY_MIN", 70),
   // 🆕 NEW POOL DLMM (tipe kedua, 21 Des 2026)
   newPoolAgeMaxMin: numEnv("NEWPOOL_AGE_MAX_MINUTES", 60),
-  newPoolLiqMinUsd: numEnv("NEWPOOL_LIQ_MIN_USD", 5_000),
+  newPoolLiqMinUsd: numEnv("NEWPOOL_LIQ_MIN_USD", 1_500),
   newPoolTx5mMin: numEnv("NEWPOOL_TX5M_MIN", 5),
   newPoolVol5mMinUsd: numEnv("NEWPOOL_VOL5M_MIN_USD", 500),
   newPoolMcapMinUsd: numEnv("NEWPOOL_MCAP_MIN_USD", 20_000),
   newPoolTopHoldersMaxPct: numEnv("NEWPOOL_TOP_HOLDERS_MAX_PCT", 50),
-  newPoolBotsMaxPct: numEnv("NEWPOOL_BOTS_MAX_PCT", 35),
+  newPoolBotsMaxPct: numEnv("NEWPOOL_BOTS_MAX_PCT", 60),
   newPoolCooldownMs: numEnv("NEWPOOL_COOLDOWN_MIN", 60) * 60_000,
   newPoolMaxPerScan: Math.floor(numEnv("NEWPOOL_MAX_PER_SCAN", 2)),
   newPoolEnrichMax: Math.floor(numEnv("NEWPOOL_ENRICH_MAX", 12)),
@@ -2246,7 +2246,7 @@ async function selfTest() {
   eq("new pool stage1 lolos", newPoolStage1Reject(goodPool(), now), null);
   const poolCases = [
     ["pool tua 61 mnt", (c) => { c.poolCreatedAtMs = now - 61 * 60000; }],
-    ["likuiditas pool kecil", (c) => { c.liq = 4_000; }],
+    ["likuiditas pool kecil", (c) => { c.liq = 1_000; }],
     ["tx5m sedikit", (c) => { c.tx5m = 4; }],
     ["volume5m lemah", (c) => { c.vol5m = 400; }],
     ["RugCheck danger", (c) => {
@@ -2254,7 +2254,7 @@ async function selfTest() {
     ["mcap kecil", (c) => { c.mcap = 15_000; }],
     ["authority aktif", (c) => { c.mintAuthority = true; }],
     ["top holders tinggi", (c) => { c.topHoldersPct = 60; }],
-    ["bots tinggi", (c) => { c.botsPct = 50; }],
+    ["bots tinggi", (c) => { c.botsPct = 65; }],
     ["pair bukan SOL", (c) => { c.pairSol = false; }],
     ["bukan DLMM", (c) => { c.poolType = "damm_v2"; }],
   ];
@@ -2262,6 +2262,15 @@ async function selfTest() {
     const c = goodPool(); mutate(c);
     eq("new pool " + name + " ditolak", evaluateNewPool(c, now).label, null);
   }
+  const poolLoose = goodPool();
+  poolLoose.liq = 2_000; poolLoose.botsPct = 55;
+  eq("new pool liq $2rb bots 55% lolos gate longgar",
+    evaluateNewPool(poolLoose, now).label !== null, true);
+  eq("new pool liq $2rb stage1 lolos",
+    newPoolStage1Reject(poolLoose, now), null);
+  const trenchesBots = good(); trenchesBots.botsPct = 55;
+  eq("trenches bots 55% tetap ditolak",
+    evaluate(trenchesBots, now).verdict, "Red Flag Tinggi");
   const poolUnknownAuth = goodPool();
   poolUnknownAuth.mintAuthority = null; poolUnknownAuth.freezeAuthority = null;
   const evUnknownAuth = evaluateNewPool(poolUnknownAuth, now);
