@@ -1584,8 +1584,10 @@ function selfTest() {
 }
 
 // ------------------------------------------------------------------- main
-const isMain = process.argv[1] &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isMain = (process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) ||
+  process.argv.slice(2).some((a) =>
+    ["--loop", "--dry-run", "dry-run", "self-test"].includes(a));
 if (isMain) {
   const arg = process.argv[2] || "";
   if (arg === "self-test") selfTest();
